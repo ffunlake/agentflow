@@ -1,0 +1,9 @@
+schema: agentflow
+context: |
+  AgentFlow is a Go application for visible Codex/OpenCode collaboration.
+  Use provider-native messaging. Keep durable identity, revision and idempotency gates.
+rules:
+  proposal:
+    - Define scope, non-goals and observable acceptance criteria.
+  tasks:
+    - Use tracked Markdown checkboxes and state how each task is verified.

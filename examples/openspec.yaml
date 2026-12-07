@@ -1,0 +1,46 @@
+# OpenSpec determines dependencies; bindings determine which agent receives work.
+version: 1
+name: openspec-team
+terminal: cmux
+lead: main
+context_dir: ../.agentflow/context
+defaults:
+  tool: codex
+  cwd: ..
+  permissions: default
+  session: persistent
+agents:
+  main:
+    tool: opencode
+    permissions: full
+    role: 协调者
+    prompt: 通过 AgentFlow 启动 OpenSpec 工作流，处理需要用户决策的阻塞并汇总最终结果。
+  builder:
+    role: 规格与实现工程师
+    prompt: 只执行当前 OpenSpec 阶段，读取前置产物，写入指定产物或实现代码，并回报真实验证证据。
+  reviewer:
+    role: 独立审查与验证工程师
+    prompt: 检查当前阶段的产物或实现；不符合时明确说明修改原因，符合后才批准或交接。
+layout:
+  split: columns
+  ratio: 0.4
+  children:
+    - agent: main
+    - split: rows
+      children:
+        - agent: builder
+        - agent: reviewer
+workflow:
+  type: openspec
+  openspec:
+    schema: ../openspec/schemas/agentflow/schema.yaml
+    project: ..
+    # Use a descriptive new change name for each independent feature.
+    change: my-first-change
+    bindings:
+      proposal: {agent: builder, reviewer: reviewer}
+      specs: {agent: builder, reviewer: reviewer}
+      design: {agent: builder, reviewer: reviewer}
+      tasks: {agent: builder, reviewer: reviewer}
+      apply: {agent: builder, reviewer: reviewer, changes: tasks}
+      verify: {agent: reviewer, changes: apply}

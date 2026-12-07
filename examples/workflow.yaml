@@ -5,7 +5,10 @@ terminal: cmux
 lead: main
 context_dir: ../.agentflow/context
 defaults:
+  tool: opencode
   cwd: ..
+  permissions: full
+  session: fresh
 agents:
   main:
     role: Coordinator

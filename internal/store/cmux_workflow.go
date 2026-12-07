@@ -95,7 +95,7 @@ func (s *Store) BeginCMUXDispatch(ctx context.Context, a MessageActor, id string
 }
 
 func (s *Store) ReplyCMUXWorkflow(ctx context.Context, reply MessageCommand, event loopcore.Event, native CMUXWorkflowReceipt) (WorkflowResult, error) {
-	status := map[string]string{"handoff": "DONE", "approve": "DONE", "changes": "DONE", "retry": "FAILED", "blocked": "BLOCKED_CONFIRM"}[event.Kind]
+	status := map[string]string{"handoff": "DONE", "approve": "DONE", "changes": "DONE", "dispatch": "DONE", "complete": "DONE", "retry": "FAILED", "blocked": "BLOCKED_CONFIRM"}[event.Kind]
 	if status == "" || reply.ReportStatus != status || reply.Kind != "reply" || reply.RequestID != event.ID || reply.Actor.AgentID != event.Actor || reply.ReplyTo != event.MessageID || native.RequestID != event.ID {
 		return WorkflowResult{}, loopcore.ErrTransition
 	}

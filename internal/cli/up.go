@@ -34,6 +34,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&real.surface, "surface", "", "unsupported: up creates new terminal surfaces")
 	flags.StringVar(&real.nativeBinary, "native-binary", "", "absolute native executable (default: real PATH lookup)")
 	flags.StringVar(&real.cmuxBinary, "cmux-binary", "", "absolute cmux executable (default: real PATH lookup)")
+	flags.StringVar(&real.orcaBinary, "orca-binary", "", "absolute Orca executable for terminal: orca (default: PATH lookup)")
 	for _, name := range []string{"codex", "opencode", "claude"} {
 		flags.Func(name+"-binary", "absolute "+name+" executable for cmux TUI launch", func(value string) error {
 			if value == "" {
@@ -50,7 +51,7 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 	flags.Usage = func() {
 		usage.WriteString("Usage: agentflow up -f <config> [--dry-run] [--tool <opencode|codex|claude>] [--json]\nReal startup: --run ID [--task TEXT] [--window REF] [--run-dir DIR]\n\n")
 		flags.PrintDefaults()
-		usage.WriteString("\nDefault real up creates a new cmux workspace from layout and starts interactive tools. If the frozen config contains workflow, up also starts the foreground cmux coordinator and keeps running; otherwise it returns after LAUNCHED. Native READY and runtime communication remain UNVERIFIED. Explicit --headless-codex, --headless-opencode or --headless-claude supports same-tool persistent logical seats and workflow results without cmux. Capability remains PARTIAL.\n")
+		usage.WriteString("\nVisible up uses terminal: cmux or terminal: orca. cmux creates a new workspace; Orca creates a new role tab with layout splits in an existing local workspace. Orca workflow recipients require OpenCode. If the frozen config contains workflow, up starts its foreground coordinator and keeps running; otherwise it returns after LAUNCHED. Explicit --headless-codex, --headless-opencode or --headless-claude supports same-tool persistent logical seats and workflow results without terminal panes. Capability remains PARTIAL.\n")
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -132,6 +133,6 @@ func formatStartupPlan(plan *runtime.StartupPlan) string {
 		}
 		out.WriteByte('\n')
 	}
-	out.WriteString("Plan only; no processes launched or state written. Default real up launches a new cmux workspace and persists surface registration; headless requires explicit --headless-codex, --headless-opencode or --headless-claude startup. Native READY, runtime communication and effective permissions remain UNVERIFIED.\n")
+	out.WriteString("Plan only; no processes launched or state written. Visible up uses the configured cmux or Orca terminal backend and persists role bindings; headless requires explicit --headless-codex, --headless-opencode or --headless-claude startup. Native READY, runtime communication and effective permissions remain UNVERIFIED.\n")
 	return out.String()
 }

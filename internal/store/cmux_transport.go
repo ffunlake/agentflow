@@ -15,6 +15,7 @@ import (
 // The immutable receipt lives in the existing append-only journal; seats retain
 // the current generation and UUIDs used by all actor and delivery gates.
 type SurfaceRegistration struct {
+	Terminal     string `json:"terminal,omitempty"` // absent in legacy cmux receipts
 	RunID        string `json:"run_id"`
 	AgentID      string `json:"agent_id"`
 	Generation   int64  `json:"generation"`
@@ -62,7 +63,7 @@ func (s *Store) RegisterCMUXSurfaces(ctx context.Context, bindings []SurfaceRegi
 		err := tx.QueryRowContext(ctx, `SELECT details FROM journal WHERE run_id=? AND agent_id=? AND generation=? AND event='CMUX_SURFACE_REGISTERED' ORDER BY seq DESC LIMIT 1`, b.RunID, b.AgentID, b.Generation).Scan(&previous)
 		if err == nil {
 			var old SurfaceRegistration
-			if json.Unmarshal([]byte(previous), &old) != nil || old.Status != "UNVERIFIED" || old.LaunchID != b.LaunchID || old.Tool != b.Tool {
+			if json.Unmarshal([]byte(previous), &old) != nil || old.Status != "UNVERIFIED" || old.LaunchID != b.LaunchID || old.Tool != b.Tool || old.Terminal != b.Terminal {
 				return ErrIdempotencyConflict
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE seats SET workspace_id=?,surface_id=?,status=? WHERE run_id=? AND agent_id=? AND generation=? AND is_current=1 AND status='UNVERIFIED'`, b.WorkspaceID, b.SurfaceID, b.Status, b.RunID, b.AgentID, b.Generation); err != nil {
@@ -91,7 +92,9 @@ func surfaceBinding(ctx context.Context, tx queryRower, a MessageActor) (Surface
 		return SurfaceRegistration{}, err
 	}
 	var data string
-	err := tx.QueryRowContext(ctx, `SELECT details FROM journal WHERE run_id=? AND agent_id=? AND generation=? AND event='CMUX_SURFACE_REGISTERED' ORDER BY seq DESC LIMIT 1`, a.RunID, a.AgentID, a.Generation).Scan(&data)
+	// A pane belongs to the launch, not to a single conversation generation.
+	// Fresh sessions reuse that pane; the current seat below fences its identity.
+	err := tx.QueryRowContext(ctx, `SELECT details FROM journal WHERE run_id=? AND agent_id=? AND event='CMUX_SURFACE_REGISTERED' ORDER BY seq DESC LIMIT 1`, a.RunID, a.AgentID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SurfaceRegistration{}, messagingError("SURFACE_UNBOUND", "cmux.surface", "no surface registration for current generation")
 	}
@@ -106,9 +109,10 @@ func surfaceBinding(ctx context.Context, tx queryRower, a MessageActor) (Surface
 	if err != nil {
 		return b, err
 	}
-	if b.RunID != a.RunID || b.AgentID != a.AgentID || b.Generation != a.Generation || b.Status != "LAUNCHED" || b.LaunchID == "" || b.SurfaceID == "" || b.WorkspaceID == "" || b.Tool != seat.Tool || b.SurfaceID != seat.SurfaceID || b.WorkspaceID != seat.WorkspaceID {
+	if b.RunID != a.RunID || b.AgentID != a.AgentID || b.Generation > a.Generation || b.Status != "LAUNCHED" || b.LaunchID == "" || b.SurfaceID == "" || b.WorkspaceID == "" || b.Tool != seat.Tool || b.SurfaceID != seat.SurfaceID || b.WorkspaceID != seat.WorkspaceID {
 		return b, messagingError("SURFACE_UNBOUND", "cmux.surface", "current seat differs from launch registration")
 	}
+	b.Generation = a.Generation
 	if gate, err := bindingGate(ctx, tx, seat, true); err != nil {
 		return b, err
 	} else if gate != "" {
@@ -130,7 +134,7 @@ func (s *Store) CMUXSurface(ctx context.Context, a MessageActor) (SurfaceRegistr
 	return b, tx.Commit()
 }
 
-// BindCMUXNativeSession promotes a launcher-owned OpenCode surface only after
+// BindCMUXNativeSession promotes a launcher-owned native surface only after
 // the runtime has independently matched cmux resume metadata and session data.
 func (s *Store) BindCMUXNativeSession(ctx context.Context, a MessageActor, observed SurfaceRegistration, sessionID string) (resultErr error) {
 	if strings.TrimSpace(sessionID) == "" || len(sessionID) > 512 || strings.ContainsAny(sessionID, "\x00\r\n\t ") {
@@ -145,7 +149,7 @@ func (s *Store) BindCMUXNativeSession(ctx context.Context, a MessageActor, obser
 	if err != nil {
 		return err
 	}
-	if b != observed || b.Tool != "opencode" {
+	if b != observed || (b.Tool != "opencode" && b.Tool != "codex" && b.Tool != "claude") {
 		return messagingError("GENERATION_MISMATCH", "cmux.native_session", "surface registration changed or tool is unsupported")
 	}
 	seat, err := recoverySeat(ctx, tx, a.RunID, a.AgentID)

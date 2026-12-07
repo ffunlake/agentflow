@@ -83,6 +83,57 @@ func assignment() SendMessage {
 	return SendMessage{Actor: ipc.Actor{RunID: "run-test", AgentID: "main", Generation: 1}, RequestID: "work-1", Recipient: "builder", Body: "work body\n中文"}
 }
 
+func TestSessionSubmitNotAttemptedReleasesClaimForRetry(t *testing.T) {
+	db, _, _, _ := sessionFixture(t)
+	reset := &fakeResetAdapter{}
+	submit := &fakeSubmitAdapter{submit: func(context.Context, SeatSnapshot, store.Message) (Submission, error) {
+		return Submission{}, &SubmitNotAttemptedError{Coordination: "SEAT_BUSY"}
+	}}
+	coordinator, err := NewSessionCoordinator(db, reset, submit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := assignment()
+	command.Session = "persistent"
+	record, err := coordinator.Assign(t.Context(), command)
+	if err != nil || record.Delivery.Phase != "QUEUED" || record.Coordination != "SEAT_BUSY" || record.Delivery.Attempt != 0 {
+		t.Fatal(record, err)
+	}
+	seat, err := db.GetSeat(t.Context(), command.Actor.RunID, command.Recipient, 1)
+	if err != nil || seat.Status != Ready || seat.CurrentMessageID != "" {
+		t.Fatal("unattempted submit retained seat claim", seat, err)
+	}
+	submit.submit = nil
+	record, err = coordinator.Advance(t.Context(), command.Actor, record.Message.ID)
+	if err != nil || record.Delivery.Phase != "SENT" || submit.calls.Load() != 2 {
+		t.Fatal(record, submit.calls.Load(), err)
+	}
+}
+
+func TestSessionSubmitNotAttemptedReleasesClaimAfterCallerCancellation(t *testing.T) {
+	db, _, _, _ := sessionFixture(t)
+	reset := &fakeResetAdapter{}
+	ctx, cancel := context.WithCancel(t.Context())
+	submit := &fakeSubmitAdapter{submit: func(context.Context, SeatSnapshot, store.Message) (Submission, error) {
+		cancel()
+		return Submission{}, &SubmitNotAttemptedError{Coordination: "INPUT_UNVERIFIED"}
+	}}
+	coordinator, err := NewSessionCoordinator(db, reset, submit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := assignment()
+	command.Session = "persistent"
+	record, err := coordinator.Assign(ctx, command)
+	if err == nil || record.Delivery.Phase != "QUEUED" || record.Delivery.Attempt != 0 {
+		t.Fatal(record, err)
+	}
+	seat, seatErr := db.GetSeat(t.Context(), command.Actor.RunID, command.Recipient, 1)
+	if seatErr != nil || seat.Status != Ready || seat.CurrentMessageID != "" {
+		t.Fatal("canceled unattempted submit retained seat claim", seat, seatErr)
+	}
+}
+
 func requireSessionCode(t *testing.T, err error, code string) {
 	t.Helper()
 	var public *store.MessagingError

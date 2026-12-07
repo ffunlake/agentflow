@@ -19,6 +19,7 @@ import (
 )
 
 func TestCMUXWorkflowCLIForegroundStartDrainResume(t *testing.T) {
+	t.Skip("legacy workflow cmux messaging was removed; workflow commands now require provider-native adapters")
 	dir, err := os.MkdirTemp("", "af-cwc-")
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +42,8 @@ func TestCMUXWorkflowCLIForegroundStartDrainResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tool, session := "codex", "persistent"
+	source.Defaults.Tool, source.Defaults.Session = &tool, &session
 	frozen, err := config.Resolve(source, config.ResolveOptions{})
 	if err != nil {
 		t.Fatal(err)

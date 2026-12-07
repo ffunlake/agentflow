@@ -21,6 +21,7 @@ type UpOptions struct {
 	Native   runtime.NativeOptions
 	Headless *runtime.HeadlessOptions
 	CMUX     *runtime.CMUXWorkspaceOptions
+	Orca     *runtime.OrcaWorkspaceOptions
 }
 
 type UpResult struct {
@@ -43,6 +44,7 @@ type UpResult struct {
 	ReadyProofs          []store.StartupReadyProof    `json:"ready_proofs,omitempty"`
 	Diagnostics          []runtime.Diagnostic         `json:"diagnostics"`
 	CMUX                 *runtime.CMUXWorkspaceResult `json:"cmux,omitempty"`
+	Orca                 *runtime.OrcaWorkspaceResult `json:"orca,omitempty"`
 	Registration         string                       `json:"registration,omitempty"`
 }
 
@@ -51,9 +53,9 @@ var upRunID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$`)
 // Up returns the coordinator with the original lock/store still owned. The
 // caller must Serve or Close it. It never retries or reopens an earlier attempt.
 func Up(ctx context.Context, plan *runtime.StartupPlan, o UpOptions) (*Coordinator, UpResult, error) {
-	if o.CMUX != nil {
+	if o.CMUX != nil || o.Orca != nil {
 		if o.Headless != nil {
-			return nil, UpResult{Status: "FAILED"}, errors.New("cmux and headless startup are mutually exclusive")
+			return nil, UpResult{Status: "FAILED"}, errors.New("visible terminal and headless startup are mutually exclusive")
 		}
 		r, err := UpCMUX(ctx, plan, o)
 		return nil, r, err

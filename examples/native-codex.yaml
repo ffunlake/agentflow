@@ -1,0 +1,38 @@
+# OpenCode main delegates one pipeline stage to a visible Codex worker.
+version: 1
+name: native-codex-team
+terminal: cmux
+lead: main
+context_dir: ../.agentflow/context
+
+defaults:
+  cwd: ..
+  permissions: default
+  session: persistent
+
+agents:
+  main:
+    tool: opencode
+    role: 主 agent
+    permissions: full
+    prompt: |
+      通过 AgentFlow 启动任务、等待 Codex worker，并核对最终 handoff。
+      不要使用 cmux agent message 或直接向其它分屏输入任务。
+  codex-worker:
+    tool: codex
+    role: Codex 执行者
+    prompt: |
+      只执行 AgentFlow 当前派发的任务。
+      完成后按 dispatch 中的协议返回结构化 handoff 和真实证据。
+
+layout:
+  split: columns
+  ratio: 0.5
+  children:
+    - agent: main
+    - agent: codex-worker
+
+workflow:
+  type: pipeline
+  flow: main -> codex-worker -> main
+  max_attempts: 2

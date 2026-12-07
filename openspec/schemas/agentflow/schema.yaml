@@ -1,0 +1,36 @@
+# Standard OpenSpec v1 schema; agent assignment lives in the team's bindings.
+name: agentflow
+version: 1
+description: Proposal, specifications, design and tasks followed by implementation.
+artifacts:
+  - id: proposal
+    generates: proposal.md
+    description: Why the change is needed and which capabilities it affects.
+    template: proposal.md
+    instruction: Define the problem, scope, non-goals and impacted capabilities.
+    requires: []
+  - id: specs
+    generates: specs/**/*.md
+    description: Observable requirements and acceptance scenarios.
+    template: spec.md
+    instruction: |
+      Write one specs/<capability>/spec.md per capability. Use OpenSpec delta
+      sections ADDED/MODIFIED/REMOVED Requirements, ### Requirement headings,
+      SHALL/MUST wording, and #### Scenario headings with WHEN/THEN steps.
+    requires: [proposal]
+  - id: design
+    generates: design.md
+    description: Technical approach, alternatives, risks and validation.
+    template: design.md
+    instruction: Explain implementation decisions and trade-offs; resolve blocking questions.
+    requires: [proposal]
+  - id: tasks
+    generates: tasks.md
+    description: Verifiable implementation and test checklist.
+    template: tasks.md
+    instruction: Every task must be a - [ ] numbered item with a concrete verification method.
+    requires: [specs, design]
+apply:
+  requires: [tasks]
+  tracks: tasks.md
+  instruction: Implement pending tasks and check them off only after verifying their results.

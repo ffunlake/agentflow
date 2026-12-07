@@ -99,6 +99,12 @@ func Resolve(c *Config, options ResolveOptions) (*Resolved, error) {
 		}
 		r.Agents[id] = resolved
 	}
+	if err := resolveOpenSpec(r.Workflow, base); err != nil {
+		return nil, err
+	}
+	if err := ValidateWorkflow(r.Workflow, sortedIDs(c.Agents), r.Lead); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return nil, &FieldError{Path: "$", Message: "encode snapshot", Cause: err}

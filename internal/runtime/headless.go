@@ -325,27 +325,103 @@ func workflowNativePrompt(body string) string {
 	var intent loopcore.Intent
 	_ = json.Unmarshal([]byte(body), &intent)
 	protocol := "AgentFlow result protocol: return exactly one final JSON object, no markdown. Fields: kind (handoff|approve|changes|retry|blocked), handoff ({summary,evidence:[references],next}), accepted ([boolean per acceptance criterion]), reason. Execute success requires handoff with at least one non-empty, truthful evidence reference; if no file was created, cite the concrete result from this stage. Review success requires approve and explicit true for every criterion. Use changes/retry with reason for failure, blocked with reason for a user decision. Do not claim tests or evidence you did not verify."
-	if intent.Purpose == "execute" && len(intent.Acceptance) == 0 {
+	if intent.Step == "verify" {
+		protocol += " For an OpenSpec verification failure, return kind=changes with a concrete reason; the engine will invalidate affected stages. A successful verify returns handoff with actual test evidence."
+	}
+	if intent.Purpose == "review" {
+		protocol += " Review only the existing outputs and evidence. Execution instructions describe what to check, not work for you to redo. Do not modify the artifacts or implementation; return changes with a reason if correction is needed."
+	}
+	if intent.Purpose == "coordinate" {
+		protocol = "AgentFlow central coordinator: inspect the original task and latest worker report in this dispatch. Choose exactly one configured worker for the next scoped assignment and return {\"kind\":\"dispatch\",\"recipient\":\"worker-id\",\"instruction\":\"specific task\"}; or return {\"kind\":\"complete\"} when the original task is finished. If a user decision is required, return {\"kind\":\"blocked\",\"reason\":\"specific decision needed\"}. Do not assign work directly to another worker outside this protocol."
+	} else if intent.Purpose == "work" {
+		protocol = "AgentFlow centrally routed worker: perform only the scoped assignment in this dispatch, using the original task and prior handoff as context. Return exactly one final JSON object with kind=handoff and handoff={summary,evidence:[references],next}; use kind=retry or kind=blocked with a concrete reason if you cannot complete it. Every result returns to the main lead for the next routing decision. evidence must contain at least one non-empty, truthful reference; if no file was created, cite the concrete result from this stage. Do not claim tests or evidence you did not verify."
+	} else if intent.Purpose == "execute" && len(intent.Acceptance) == 0 {
 		protocol = "AgentFlow pipeline stage: perform only this role's part of the original task, using the preceding handoff as context. When finished, hand off to the next configured role. Return exactly one final JSON object, no markdown, with kind=handoff and handoff={summary,evidence:[references],next}. evidence must contain at least one non-empty, truthful reference; if no file was created, cite the concrete result from this stage. Use kind=retry with a reason to retry this stage, or kind=blocked with a reason to pause for the lead. Do not approve or review the whole task, and do not claim tests or evidence you did not verify."
 	}
-	return body + "\n" + protocol + "\n"
+	return body + "\n" + protocol + `
+For a handoff use this exact shape: {"kind":"handoff","handoff":{"summary":"actual result","evidence":["path/to/file: verification detail"],"next":"suggested next action"}}. Each evidence entry is a string, not an object. No status, reference, or description fields are needed.
+`
+}
+
+// Accept explicit reference/description evidence without inferring success or
+// relaxing the result identity, kind, or acceptance checks. Keep the raw worker
+// text in the receipt and reply; only the event's references are normalized.
+func nativeResultEvidence(text string) (string, error) {
+	if err := uniqueJSON([]byte(text)); err != nil {
+		return "", err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &fields); err != nil {
+		return "", err
+	}
+	if fields["handoff"] == nil {
+		return text, nil
+	}
+	var handoff map[string]json.RawMessage
+	if err := json.Unmarshal(fields["handoff"], &handoff); err != nil {
+		return "", err
+	}
+	var evidence []json.RawMessage
+	if err := json.Unmarshal(handoff["evidence"], &evidence); err != nil {
+		return "", err
+	}
+	var references []string
+	for _, raw := range evidence {
+		var reference string
+		if json.Unmarshal(raw, &reference) == nil && string(raw) != "null" {
+			references = append(references, reference)
+			continue
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(raw, &object) != nil || object == nil || len(object) > 2 || object["reference"] == nil {
+			return "", errors.New("invalid evidence reference")
+		}
+		for key := range object {
+			if key != "reference" && key != "description" {
+				return "", errors.New("unknown evidence field")
+			}
+		}
+		if json.Unmarshal(object["reference"], &reference) != nil || strings.TrimSpace(reference) == "" {
+			return "", errors.New("empty evidence reference")
+		}
+		if description := object["description"]; description != nil {
+			var detail string
+			if string(description) == "null" || json.Unmarshal(description, &detail) != nil {
+				return "", errors.New("invalid evidence description")
+			}
+			if detail != "" {
+				reference += " — " + detail
+			}
+		}
+		references = append(references, reference)
+	}
+	handoff["evidence"], _ = json.Marshal(references)
+	fields["handoff"], _ = json.Marshal(handoff)
+	encoded, err := json.Marshal(fields)
+	return string(encoded), err
 }
 
 func workflowNativeReply(prefix, text string, s SeatSnapshot, m store.Message, c loopcore.Cursor) (ReplyMessage, loopcore.Event, error) {
 	var result struct {
-		Kind     string            `json:"kind"`
-		Handoff  *loopcore.Handoff `json:"handoff,omitempty"`
-		Accepted []bool            `json:"accepted,omitempty"`
-		Reason   string            `json:"reason,omitempty"`
+		Kind        string            `json:"kind"`
+		Recipient   string            `json:"recipient,omitempty"`
+		Instruction string            `json:"instruction,omitempty"`
+		Handoff     *loopcore.Handoff `json:"handoff,omitempty"`
+		Accepted    []bool            `json:"accepted,omitempty"`
+		Reason      string            `json:"reason,omitempty"`
 	}
-	d := json.NewDecoder(strings.NewReader(text))
+	decoded, normalizeErr := nativeResultEvidence(text)
+	if normalizeErr != nil {
+		return ReplyMessage{}, loopcore.Event{}, errors.New("native workflow evidence is invalid")
+	}
+	d := json.NewDecoder(strings.NewReader(decoded))
 	d.DisallowUnknownFields()
 	if uniqueJSON([]byte(text)) != nil || exactResultFields([]byte(text)) != nil || d.Decode(&result) != nil || d.Decode(new(any)) != io.EOF {
 		return ReplyMessage{}, loopcore.Event{}, errors.New("native workflow result is not structured JSON")
 	}
 	status := "DONE"
 	switch result.Kind {
-	case "handoff", "approve", "changes":
+	case "handoff", "approve", "changes", "dispatch", "complete":
 	case "retry":
 		status = "FAILED"
 	case "blocked":
@@ -355,7 +431,7 @@ func workflowNativeReply(prefix, text string, s SeatSnapshot, m store.Message, c
 	}
 	id := prefix + m.ID
 	e := loopcore.Event{ID: id, Revision: c.Revision, Kind: result.Kind, Actor: s.AgentID, MessageID: m.ID,
-		Handoff: result.Handoff, Accepted: result.Accepted, Reason: result.Reason}
+		Recipient: result.Recipient, Instruction: result.Instruction, Handoff: result.Handoff, Accepted: result.Accepted, Reason: result.Reason}
 	return ReplyMessage{Actor: seatActor(s), RequestID: id, MessageID: m.ID, Body: text, Status: status}, e, nil
 }
 
@@ -395,7 +471,7 @@ func exactResultFields(body []byte) error {
 	}
 	for key, raw := range fields {
 		switch key {
-		case "kind", "accepted", "reason":
+		case "kind", "accepted", "reason", "recipient", "instruction":
 		case "handoff":
 			var handoff map[string]json.RawMessage
 			if json.Unmarshal(raw, &handoff) != nil || handoff == nil {

@@ -49,6 +49,22 @@ type Submission struct {
 	Channel  string
 }
 
+// SubmitNotAttemptedError proves the adapter performed no provider mutation.
+// SessionCoordinator may safely release the durable submit claim and requeue.
+type SubmitNotAttemptedError struct {
+	Coordination string
+	Err          error
+}
+
+func (e *SubmitNotAttemptedError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return e.Coordination
+}
+
+func (e *SubmitNotAttemptedError) Unwrap() error { return e.Err }
+
 // SubmitAdapter is independent of reset; only confirmed READY work reaches it.
 // It must recheck/protect native input at the operation boundary, just as Reset.
 type SubmitAdapter interface {
@@ -164,6 +180,10 @@ func (s *SessionCoordinator) advance(ctx context.Context, actor ipc.Actor, id st
 				return r, err
 			}
 			input, inspectErr := s.reset.Inspect(ctx, request.Previous)
+			var diagnostic *store.MessagingError
+			if errors.As(inspectErr, &diagnostic) {
+				return r, diagnostic
+			}
 			if permanentRecoveryError(inspectErr) {
 				return r, inspectErr
 			}
@@ -182,10 +202,24 @@ func (s *SessionCoordinator) advance(ctx context.Context, actor ipc.Actor, id st
 			return w.Record, err
 		}
 		native, resetErr := s.reset.Reset(ctx, request)
+		var resetDiagnostic *store.MessagingError
+		if errors.As(resetErr, &resetDiagnostic) {
+			if err := s.db.NoteSessionUnknown(ctx, id, "reset", resetErr.Error()); err != nil {
+				return w.Record, err
+			}
+			return w.Record, resetDiagnostic
+		}
 		if resetErr != nil || native.validate() != nil || native.SessionID == seat.Native.SessionID || native.WorkspaceID != seat.Native.WorkspaceID || native.SurfaceID != seat.Native.SurfaceID {
 			return s.unknown(ctx, id, "reset")
 		}
 		claim, readyErr := s.reset.WaitReady(ctx, request, native)
+		var readyDiagnostic *store.MessagingError
+		if errors.As(readyErr, &readyDiagnostic) {
+			if err := s.db.NoteSessionUnknown(ctx, id, "reset", readyErr.Error()); err != nil {
+				return w.Record, err
+			}
+			return w.Record, readyDiagnostic
+		}
 		expected := seatActor(seat)
 		expected.Generation++
 		if readyErr != nil || claim.Actor != expected || claim.Native != native || claim.Tool != seat.Tool || claim.Status != Ready {
@@ -215,6 +249,10 @@ func (s *SessionCoordinator) advance(ctx context.Context, actor ipc.Actor, id st
 		blocked = "INPUT_UNVERIFIED"
 	} else if w.Seat.Status == Ready && w.Seat.CurrentMessageID == "" {
 		input, inspectErr := s.reset.Inspect(ctx, seat)
+		var diagnostic *store.MessagingError
+		if errors.As(inspectErr, &diagnostic) {
+			return r, diagnostic
+		}
 		if permanentRecoveryError(inspectErr) {
 			return r, inspectErr
 		}
@@ -232,6 +270,26 @@ func (s *SessionCoordinator) advance(ctx context.Context, actor ipc.Actor, id st
 		return w.Record, err
 	}
 	result, submitErr := s.submit.Submit(ctx, seat, w.Record.Message)
+	var notAttempted *SubmitNotAttemptedError
+	if errors.As(submitErr, &notAttempted) {
+		record, releaseErr := s.db.RequeueSessionSubmit(context.WithoutCancel(ctx), id, w.Seat, notAttempted.Coordination)
+		if releaseErr != nil {
+			return record, errors.Join(submitErr, releaseErr)
+		}
+		if notAttempted.Coordination == "SEAT_BUSY" || notAttempted.Coordination == "SEAT_QUEUE" || notAttempted.Coordination == "INPUT_DRAFT" {
+			return record, nil
+		}
+		return record, submitErr
+	}
+	if _, recoverable := s.submit.(interface {
+		ResolveSubmission(context.Context, SeatSnapshot, store.Message) (Submission, error)
+	}); recoverable && submitErr != nil {
+		if err := s.db.NoteSessionUnknown(ctx, id, "submit", submitErr.Error()); err != nil {
+			return w.Record, err
+		}
+		w, err := s.db.SessionWork(ctx, id)
+		return w.Record, err // The runner reconciles the exact native message ID.
+	}
 	if submitErr != nil || !result.Accepted || result.Actor != seatActor(seat) || result.Native != seat.Native || !identityText(result.Channel) || result.Channel == "UNVERIFIED" {
 		return s.unknown(ctx, id, "submit")
 	}

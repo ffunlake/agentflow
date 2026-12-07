@@ -1,0 +1,52 @@
+# Orca must already have this local project registered as a workspace.
+# Creates a new tab with three role panes; tasks/results use OpenCode HTTP APIs.
+version: 1
+name: orca-team
+terminal: orca
+lead: main
+context_dir: ../.agentflow/context
+defaults:
+  tool: opencode
+  cwd: ..
+  permissions: default
+  session: persistent
+agents:
+  main:
+    role: Coordinator
+    permissions: full
+    prompt: Coordinate the user's current task, inspect evidence, and report the verified result.
+  builder:
+    role: Developer
+    prompt: Implement only the assigned task and provide concrete verification evidence.
+  reviewer:
+    role: Independent reviewer
+    prompt: Independently inspect the actual change and verify the acceptance criteria. Report specific corrections if needed.
+layout:
+  split: columns
+  children:
+    - agent: main
+    - split: rows
+      children:
+        - agent: builder
+        - agent: reviewer
+workflow:
+  type: build_review
+  entry: implement
+  completion: done
+  steps:
+    - id: implement
+      execute:
+        agent: builder
+      reviewer: reviewer
+      instruction: Implement the current user task and return evidence of the relevant checks.
+      acceptance:
+        - The requested behavior is implemented.
+        - Relevant verification passes and evidence is available.
+      handoff_required: true
+      max_attempts: 3
+      transitions:
+        approve: next
+        changes: self
+        retry: self
+        blocked: pause
+      next: done

@@ -2,6 +2,8 @@ package coordinator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -15,7 +17,15 @@ import (
 // OpenCMUXTransport installs explicit foreground message and workflow transport.
 // Opening/serving never drains, creates surfaces, resets or inspects terminal UI.
 func OpenCMUXTransport(ctx context.Context, dir, runID, binary string) (*Coordinator, error) {
-	c, dir, err := lockRun(dir, runID, []string{"agentflow", "coordinator", "--cmux-transport"})
+	return openVisibleTransport(ctx, dir, runID, binary, "cmux")
+}
+
+func OpenOrcaTransport(ctx context.Context, dir, runID, binary string) (*Coordinator, error) {
+	return openVisibleTransport(ctx, dir, runID, binary, "orca")
+}
+
+func openVisibleTransport(ctx context.Context, dir, runID, binary, terminal string) (*Coordinator, error) {
+	c, dir, err := lockRun(dir, runID, []string{"agentflow", "coordinator", "--" + terminal + "-transport"})
 	if err != nil {
 		return nil, err
 	}
@@ -33,8 +43,16 @@ func OpenCMUXTransport(ctx context.Context, dir, runID, binary string) (*Coordin
 	}
 	var resolved config.Resolved
 	resolveErr := json.Unmarshal([]byte(run.ConfigSnapshot), &resolved)
-	if resolved.Workflow != nil && (resolveErr != nil || resolved.Digest != run.ConfigDigest) {
+	storedDigest := resolved.Digest
+	resolved.Digest = ""
+	canonical, encodeErr := json.Marshal(&resolved)
+	computed := sha256.Sum256(canonical)
+	resolved.Digest = storedDigest
+	if resolveErr != nil || encodeErr != nil || storedDigest == "" || storedDigest != run.ConfigDigest || storedDigest != hex.EncodeToString(computed[:]) {
 		return fail(errors.New("cmux transport snapshot differs from stored run"))
+	}
+	if resolved.Terminal != terminal {
+		return fail(errors.New("requested terminal transport differs from the frozen run"))
 	}
 	bindings, err := c.db.CMUXRegistrations(ctx, runID)
 	if err != nil {
@@ -43,15 +61,30 @@ func OpenCMUXTransport(ctx context.Context, dir, runID, binary string) (*Coordin
 	if len(bindings) == 0 {
 		return fail(&ipc.Error{Code: "SURFACE_UNBOUND", Message: "run has no cmux launcher registrations"})
 	}
+	for _, b := range bindings {
+		backend := b.Terminal
+		if backend == "" {
+			backend = "cmux"
+		}
+		if backend != terminal {
+			return fail(errors.New("surface registration belongs to another terminal backend"))
+		}
+	}
 	t, err := runtime.NewCMUXTransport(c.db, binary)
 	if err != nil {
 		return fail(err)
 	}
-	if workflowUsesOnlyOpenCodeWorkers(&resolved) {
-		adapter, err := runtime.NewCMUXOpenCode(ctx, t, dir, &resolved)
+	if resolved.Workflow != nil {
+		var adapter *runtime.SessionAdapterRouter
+		if terminal == "orca" {
+			adapter, err = runtime.NewOrcaSessionAdapterRouter(ctx, c.db, binary, dir, &resolved)
+		} else {
+			adapter, err = runtime.NewCMUXSessionAdapterRouter(ctx, t, dir, &resolved, "")
+		}
 		if err != nil {
 			return fail(err)
 		}
+		c.adapter = adapter
 		svc, err := runtime.NewMessageServiceWithAdapters(c.db, adapter, adapter)
 		if err != nil {
 			return fail(err)
@@ -64,54 +97,31 @@ func OpenCMUXTransport(ctx context.Context, dir, runID, binary string) (*Coordin
 		if err != nil {
 			return fail(err)
 		}
-		c.server, err = ipc.Listen(filepath.Join(dir, "ipc.sock"), cmuxHandler(handler(c.db, svc, runner), t), ipc.ServerOptions{ValidateActor: svc.ValidateActor})
+		leadSeat, err := c.db.RecoverySeat(ctx, runID, resolved.Lead)
+		if err != nil {
+			return fail(err)
+		}
+		c.workflow, c.lead = runner, ipc.Actor{RunID: runID, AgentID: resolved.Lead, Generation: leadSeat.Generation}
+		c.server, err = ipc.Listen(filepath.Join(dir, "ipc.sock"), handler(c.db, svc, runner), ipc.ServerOptions{ValidateActor: svc.ValidateActor})
 		if err != nil {
 			return fail(err)
 		}
 		return c, nil
 	}
+	// Runs without a workflow retain the explicit legacy cmux send/inbox API.
 	svc, err := runtime.NewMessageService(c.db)
 	if err != nil {
 		return fail(err)
 	}
-	runner, err := runtime.NewWorkflowTransportRunner(c.db, t)
-	if err != nil {
-		return fail(err)
+	h := handler(c.db, svc, nil)
+	if terminal == "cmux" {
+		h = cmuxHandler(h, t)
 	}
-	c.server, err = ipc.Listen(filepath.Join(dir, "ipc.sock"), cmuxHandler(handler(c.db, svc, runner), t), ipc.ServerOptions{ValidateActor: svc.ValidateActor})
+	c.server, err = ipc.Listen(filepath.Join(dir, "ipc.sock"), h, ipc.ServerOptions{ValidateActor: svc.ValidateActor})
 	if err != nil {
 		return fail(err)
 	}
 	return c, nil
-}
-
-func workflowUsesOnlyOpenCodeWorkers(resolved *config.Resolved) bool {
-	if resolved == nil || resolved.Workflow == nil {
-		return false
-	}
-	lead := resolved.Lead
-	steps := resolved.Workflow.RuntimeSteps()
-	if len(steps) == 0 {
-		return false
-	}
-	for _, step := range steps {
-		if step.Execute.Agent == lead || !openCodeSeat(resolved, step.Execute.Agent) {
-			return false
-		}
-		approver := step.Reviewer
-		if resolved.Workflow.Kind() == config.WorkflowApproval {
-			approver = step.Approver
-		}
-		if approver != lead && !openCodeSeat(resolved, approver) {
-			return false
-		}
-	}
-	return true
-}
-
-func openCodeSeat(resolved *config.Resolved, id string) bool {
-	agent := resolved.Agents[id]
-	return id != "" && agent.Tool == "opencode" && agent.Session == "persistent"
 }
 
 func cmuxHandler(base ipc.Handler, t *runtime.CMUXTransport) ipc.Handler {

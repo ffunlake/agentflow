@@ -11,6 +11,7 @@ import (
 
 	"agentflow/internal/config"
 	"agentflow/internal/loopcore"
+	"agentflow/internal/openspec"
 )
 
 const workflowAdvanced = "WORKFLOW_ADVANCED"
@@ -48,7 +49,22 @@ func workflowCursor(ctx context.Context, q queryRower, runID string) (loopcore.C
 	if err := json.Unmarshal([]byte(body), &receipt); err != nil {
 		return loopcore.Cursor{}, err
 	}
-	return receipt.Result.Cursor, nil
+	cursor := receipt.Result.Cursor
+	if cursor.Task == "" {
+		start := receipt
+		if receipt.Event.Kind != "start" {
+			err := q.QueryRowContext(ctx, `SELECT details FROM journal WHERE run_id = ? AND event = ? AND json_extract(details, '$.event.kind') = 'start' ORDER BY seq DESC LIMIT 1`, runID, workflowAdvanced).Scan(&body)
+			if err == nil {
+				if err := json.Unmarshal([]byte(body), &start); err != nil {
+					return loopcore.Cursor{}, err
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return loopcore.Cursor{}, err
+			}
+		}
+		cursor.Task = start.Event.Task
+	}
+	return cursor, nil
 }
 
 // AdvanceWorkflow is one explicit tick, never a native submission. It freezes
@@ -85,7 +101,7 @@ func (s *Store) replyWorkflow(ctx context.Context, reply MessageCommand, event l
 	// before the reply, cursor or dispatch transaction can write anything.
 	status := ""
 	switch event.Kind {
-	case "handoff", "approve", "changes":
+	case "handoff", "approve", "changes", "dispatch", "complete":
 		status = "DONE"
 	case "retry":
 		status = "FAILED"
@@ -202,6 +218,36 @@ func (s *Store) advanceWorkflowBound(ctx context.Context, actor MessageActor, ev
 	next, intent, err := loopcore.Advance(frozen.Workflow, frozen.Lead, current, event)
 	if err != nil {
 		return WorkflowResult{}, err
+	}
+	if frozen.Workflow.Kind() == config.WorkflowOpenSpec && (event.Kind == "handoff" || event.Kind == "approve") {
+		o := frozen.Workflow.OpenSpec
+		if err := openspec.ValidateMetadata(o.Project, o.Change, o.Definition.Name); err != nil {
+			return WorkflowResult{}, messagingError("OPENSPEC_ARTIFACT_INVALID", "workflow.openspec.metadata", err.Error())
+		}
+		var artifactErr error
+		if current.Step == "apply" || current.Step == "verify" {
+			for _, a := range o.Definition.Artifacts {
+				if _, err := openspec.OutputFiles(o.Project, o.Change, a.Generates); err != nil {
+					artifactErr = err
+					break
+				}
+			}
+			if o.Definition.Apply.Tracks != "" {
+				if artifactErr == nil {
+					artifactErr = openspec.ValidateTasks(o.Project, o.Change, o.Definition.Apply.Tracks)
+				}
+			}
+		} else {
+			for _, a := range o.Definition.Artifacts {
+				if a.ID == current.Step {
+					_, artifactErr = openspec.OutputFiles(o.Project, o.Change, a.Generates)
+					break
+				}
+			}
+		}
+		if artifactErr != nil {
+			return WorkflowResult{}, messagingError("OPENSPEC_ARTIFACT_INVALID", "workflow.openspec."+current.Step, artifactErr.Error())
+		}
 	}
 	result := WorkflowResult{Cursor: next}
 	if reply != nil {

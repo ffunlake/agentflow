@@ -9,12 +9,14 @@ import (
 	"strings"
 	"testing"
 
+	"agentflow/internal/config"
 	"agentflow/internal/ipc"
 	"agentflow/internal/loopcore"
 	"agentflow/internal/store"
 )
 
 type drainAdapter struct {
+	fakeResetAdapter
 	fakeSubmitAdapter
 	collected int
 	lastKind  string
@@ -41,25 +43,32 @@ func (a *drainAdapter) WorkflowReply(_ context.Context, seat SeatSnapshot, m sto
 	return ReplyMessage{Actor: seatActor(seat), RequestID: id, MessageID: m.ID, Body: "fixture result", Status: status}, e, nil
 }
 
-func drainFixture(t *testing.T, steps int, a *drainAdapter, leadApprover ...string) (*store.Store, *WorkflowRunner, ipc.Actor) {
+func drainFixture(t *testing.T, steps int, a *drainAdapter, mode ...string) (*store.Store, *WorkflowRunner, ipc.Actor) {
 	t.Helper()
 	_, frozen := workflowConfig(t)
 	base := frozen.Workflow.Steps[0]
 	base.Execute.Agent, base.Reviewer, base.Acceptance, base.MaxAttempts = "builder", "reviewer", []string{"verified"}, 1
-	if len(leadApprover) > 0 {
+	if len(mode) > 0 && mode[0] == "automatic" {
+		base.MaxAttempts = 3
+	}
+	if len(mode) > 0 && mode[0] == config.WorkflowApproval {
 		frozen.Workflow.Type = "approval"
-		base.Reviewer, base.Approver = "", leadApprover[0]
+		base.Reviewer, base.Approver = "", "main"
 	}
-	frozen.Workflow.Steps = nil
-	for i := range steps {
-		s := base
-		s.ID, s.Next = fmt.Sprintf("step-%d", i), fmt.Sprintf("step-%d", i+1)
-		if i == steps-1 {
-			s.Next = frozen.Workflow.Completion
+	if len(mode) > 0 && mode[0] == config.WorkflowLeadRouted {
+		frozen.Workflow = &config.Workflow{Type: config.WorkflowLeadRouted, Workers: []string{"builder", "reviewer"}}
+	} else {
+		frozen.Workflow.Steps = nil
+		for i := range steps {
+			s := base
+			s.ID, s.Next = fmt.Sprintf("step-%d", i), fmt.Sprintf("step-%d", i+1)
+			if i == steps-1 {
+				s.Next = frozen.Workflow.Completion
+			}
+			frozen.Workflow.Steps = append(frozen.Workflow.Steps, s)
 		}
-		frozen.Workflow.Steps = append(frozen.Workflow.Steps, s)
+		frozen.Workflow.Entry = "step-0"
 	}
-	frozen.Workflow.Entry = "step-0"
 	for id, role := range frozen.Agents {
 		role.Session = "persistent"
 		frozen.Agents[id] = role
@@ -86,7 +95,7 @@ func drainFixture(t *testing.T, steps int, a *drainAdapter, leadApprover ...stri
 			t.Fatal(err)
 		}
 	}
-	sessions, err := NewSessionCoordinator(db, &fakeResetAdapter{}, a)
+	sessions, err := NewSessionCoordinator(db, a, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +108,7 @@ func drainFixture(t *testing.T, steps int, a *drainAdapter, leadApprover ...stri
 
 func TestWorkflowDrainYieldsLeadApprovalToCurrentSeat(t *testing.T) {
 	a := &drainAdapter{}
-	db, runner, actor := drainFixture(t, 1, a, "main")
+	db, runner, actor := drainFixture(t, 1, a, config.WorkflowApproval)
 	runner.yieldLeadActor = true
 	seed, err := db.AdvanceWorkflowWithSessions(t.Context(), messageActor(actor), loopcore.Event{ID: "start", Actor: "main", Kind: "start"})
 	if err != nil {
@@ -108,6 +117,24 @@ func TestWorkflowDrainYieldsLeadApprovalToCurrentSeat(t *testing.T) {
 	out, err := runner.Drain(t.Context(), actor, seed.Cursor.Revision)
 	if err != nil || out.DispatchError != nil || !out.AwaitingActor || out.Dispatch == nil || out.Dispatch.Message.Recipient != "main" || out.Current == nil || out.Current.Phase != loopcore.Reviewing || a.collected != 1 || a.calls.Load() != 1 {
 		t.Fatalf("lead approval was not yielded without auto-approving: out=%+v collected=%d calls=%d err=%v", out, a.collected, a.calls.Load(), err)
+	}
+}
+
+func TestLeadRoutedStartYieldsDecisionToLeadWithoutNativeSelfDispatch(t *testing.T) {
+	a := &drainAdapter{}
+	_, runner, actor := drainFixture(t, 1, a, config.WorkflowLeadRouted)
+	runner.yieldLeadActor = true
+	out, err := runner.Advance(t.Context(), actor, loopcore.Event{ID: "start-central", Actor: "main", Kind: "start", Task: "Fix the issue"})
+	if err != nil || out.DispatchError != nil || !out.AwaitingActor || out.Dispatch == nil || out.Dispatch.Message.Recipient != "main" ||
+		out.Current == nil || out.Current.Phase != loopcore.Reviewing || a.calls.Load() != 0 {
+		t.Fatalf("central start was not yielded for a lead decision: out=%+v calls=%d err=%v", out, a.calls.Load(), err)
+	}
+	decision := loopcore.Event{ID: "route-central", Actor: "main", Revision: out.Current.Revision, MessageID: out.Current.DispatchID,
+		Kind: "dispatch", Recipient: "builder", Instruction: "Investigate and fix"}
+	routed, err := runner.Reply(t.Context(), ReplyMessage{Actor: actor, RequestID: decision.ID, MessageID: decision.MessageID, Body: "route to builder", Status: "DONE"}, decision)
+	if err != nil || routed.DispatchError != nil || routed.Workflow.Message == nil || routed.Workflow.Message.Recipient != "builder" ||
+		routed.Workflow.Cursor.Step != "builder" || a.calls.Load() != 1 {
+		t.Fatalf("lead decision did not dispatch the selected worker: out=%+v calls=%d err=%v", routed, a.calls.Load(), err)
 	}
 }
 

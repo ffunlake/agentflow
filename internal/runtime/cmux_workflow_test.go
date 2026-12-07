@@ -16,6 +16,10 @@ func TestCMUXWorkflowStrictReplyProtocol(t *testing.T) {
 	if r, err := parseCMUXWorkflowReply(string(valid)); err != nil || r == nil {
 		t.Fatal(r, err)
 	}
+	routed, _ := json.Marshal(CMUXWorkflowReply{V: 1, Type: "workflow_reply", RequestID: "route-1", Actor: ipc.Actor{RunID: "run", AgentID: "main", Generation: 1}, MessageID: "dispatch-1", Body: "assign tester", Status: "DONE", Workflow: CMUXWorkflowEvent{Revision: 2, Kind: "dispatch", Recipient: "tester", Instruction: "Run tests"}})
+	if r, err := parseCMUXWorkflowReply(string(routed)); err != nil || r == nil || r.Workflow.Recipient != "tester" || r.Workflow.Instruction != "Run tests" {
+		t.Fatal("central routing reply was not parsed", r, err)
+	}
 	for _, pair := range [][2]string{
 		{`"v":1`, `"v":2`},
 		{`"request_id":"reply-1"`, `"request_id":null`},

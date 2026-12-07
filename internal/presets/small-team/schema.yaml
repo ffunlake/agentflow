@@ -1,0 +1,21 @@
+name: small-team
+version: 1
+description: A task brief, implementation and independent review for small teams.
+artifacts:
+  - id: task
+    generates: task.md
+    description: A concise task brief with scope and observable acceptance criteria.
+    template: task.md
+    instruction: |
+      Write only a short task brief based on the user's request. State what to do,
+      what not to do and how completion will be verified. Do not implement yet.
+      If a decision is required to define acceptance, return blocked with the exact
+      question instead of inventing a requirement. Do not produce separate proposal,
+      design or tasks documents. Add technical notes only when this task needs them.
+    requires: []
+apply:
+  requires: [task]
+  instruction: |
+    Implement only the accepted scope in task.md and run relevant checks. Return
+    actual change and test evidence. When revising, address the review feedback and
+    rerun affected checks. Do not create extra planning documents for routine work.

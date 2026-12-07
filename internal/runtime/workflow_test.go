@@ -12,6 +12,7 @@ import (
 
 	"agentflow/internal/config"
 	"agentflow/internal/layout"
+	"agentflow/internal/loopcore"
 	"agentflow/internal/store"
 )
 
@@ -73,6 +74,25 @@ func TestBuildReviewNativePromptRequiresHandoffEvidence(t *testing.T) {
 	}
 	if prompt := workflowNativePrompt(string(body)); !strings.Contains(prompt, "at least one non-empty, truthful evidence reference") {
 		t.Fatalf("build-review worker was not told the required handoff evidence: %s", prompt)
+	}
+}
+
+func TestLeadRoutedNativeProtocol(t *testing.T) {
+	coordination, _ := json.Marshal(loopcore.Intent{Recipient: "main", Purpose: "coordinate", Instruction: "Available workers: builder, tester"})
+	prompt := workflowNativePrompt(string(coordination))
+	if !strings.Contains(prompt, `"kind":"dispatch"`) || !strings.Contains(prompt, `"kind":"complete"`) ||
+		!strings.Contains(prompt, `"recipient":"worker-id"`) || !strings.Contains(prompt, `"instruction":"specific task"`) {
+		t.Fatalf("lead coordinator did not receive routing protocol: %s", prompt)
+	}
+	work, _ := json.Marshal(loopcore.Intent{Recipient: "builder", Purpose: "work", Instruction: "Implement this task"})
+	if prompt := workflowNativePrompt(string(work)); !strings.Contains(prompt, "Every result returns to the main lead") || !strings.Contains(prompt, "kind=handoff") {
+		t.Fatalf("central worker did not receive return-to-lead protocol: %s", prompt)
+	}
+	seat := SeatSnapshot{RunID: "run", AgentID: "main", Generation: 1}
+	message := store.Message{ID: "dispatch-1"}
+	reply, event, err := workflowNativeReply("test:", `{"kind":"dispatch","recipient":"tester","instruction":"Run focused tests"}`, seat, message, loopcore.Cursor{Revision: 4})
+	if err != nil || reply.Status != "DONE" || event.Kind != "dispatch" || event.Recipient != "tester" || event.Instruction != "Run focused tests" || event.Revision != 4 {
+		t.Fatalf("native lead decision did not parse: reply=%+v event=%+v err=%v", reply, event, err)
 	}
 }
 

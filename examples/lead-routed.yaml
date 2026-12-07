@@ -1,0 +1,43 @@
+# Main lead receives every worker result and chooses the next recipient.
+version: 1
+name: lead-routed-team
+terminal: cmux
+lead: main
+context_dir: ../.agentflow/context
+
+defaults:
+  tool: opencode
+  cwd: ..
+  permissions: default
+  session: persistent
+
+agents:
+  main:
+    tool: codex
+    role: 主 agent
+    permissions: full
+    prompt: >-
+      只由主 agent 决定下一项工作派给哪个 worker。每次收到 worker 结果后，先检查 handoff 和证据，再选择一个 worker 继续，或标记任务完成。
+  builder:
+    role: 实现工程师
+    prompt: >-
+      只完成主 agent 通过 workflow dispatch 指定的工作，并返回改动摘要、真实证据和建议的下一步。
+  tester:
+    role: 验证工程师
+    prompt: >-
+      只完成主 agent 通过 workflow dispatch 指定的验证，并返回通过项、失败项、证据和建议的下一步。
+
+layout:
+  split: columns
+  ratio: 0.4
+  children:
+    - agent: main
+    - split: rows
+      ratio: 0.5
+      children:
+        - agent: builder
+        - agent: tester
+
+workflow:
+  type: lead_routed
+  workers: [builder, tester]

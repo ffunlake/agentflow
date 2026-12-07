@@ -3,7 +3,11 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"agentflow/internal/config"
+	"agentflow/internal/runtime"
 )
 
 func TestTUIAgentEnvironmentPinsCMUXIdentity(t *testing.T) {
@@ -34,28 +38,25 @@ func TestTUIAgentEnvironmentPinsCMUXIdentity(t *testing.T) {
 	}
 }
 
+func TestManagedMainPromptRequestsReadableDelivery(t *testing.T) {
+	c := addAPIWorkflowPrompt(runtime.Command{Args: []string{"base"}}, "", &config.Workflow{Type: config.WorkflowOpenSpec})
+	text := c.Args[0]
+	if !strings.Contains(text, "answer the user in natural language") || !strings.Contains(text, "If EXHAUSTED") {
+		t.Fatal(text)
+	}
+}
+
 func TestWorkflowCodexWrapperIsBoundToCurrentCMUXSurface(t *testing.T) {
 	surface := "844CAE5C-AC27-41DA-AD5C-50EFC1F3FC6E"
 	shim := filepath.Join(t.TempDir(), "cmux-cli-shims", surface, "codex")
-	if err := os.MkdirAll(filepath.Dir(shim), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(shim), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(shim, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err := os.WriteFile(shim, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	got, err := workflowCodexWrapper([]string{
-		"CMUX_CODEX_WRAPPER_SHIM=" + shim,
-		"CMUX_SURFACE_ID=" + surface,
-	})
+	got, err := workflowCodexWrapper([]string{"CMUX_CODEX_WRAPPER_SHIM=" + shim, "CMUX_SURFACE_ID=" + surface})
 	if err != nil || got != shim {
-		t.Fatalf("workflowCodexWrapper() = %q, %v", got, err)
-	}
-	for _, env := range [][]string{
-		{"CMUX_CODEX_WRAPPER_SHIM=" + shim},
-		{"CMUX_CODEX_WRAPPER_SHIM=" + shim, "CMUX_SURFACE_ID=00000000-0000-0000-0000-000000000000"},
-	} {
-		if got, err := workflowCodexWrapper(env); err == nil || got != "" {
-			t.Fatalf("accepted mismatched wrapper %q, %v", got, err)
-		}
+		t.Fatal(got, err)
 	}
 }

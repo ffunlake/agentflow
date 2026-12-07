@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -95,18 +97,74 @@ func main() {
 		writeLog(os.Getenv("CMUX_FAKE_TOOL_LOG"), map[string]any{"cwd": cwd, "args": os.Args[1:]})
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "read-screen" && os.Getenv("CMUX_FAKE_API_DIR") != "" {
+		if os.Getenv("CMUX_FAKE_API_HOME") == "1" {
+			fmt.Println("Ask anything… OpenCode Home")
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(os.Getenv("CMUX_FAKE_API_DIR"), option("--surface")+"-api-screen"))
+		if err != nil {
+			fmt.Println("Ask anything… OpenCode Home")
+			return
+		}
+		fmt.Println(string(data))
+		return
+	}
 	if len(os.Args) > 3 && os.Args[1] == "surface" && os.Args[2] == "resume" && os.Args[3] == "show" {
 		surface := option("--surface")
 		session := "ses_" + surface[len(surface)-12:]
+		kind := "opencode"
+		cwd := os.Getenv("CMUX_FAKE_CWD")
+		if surface == os.Getenv("CMUX_FAKE_CODEX_SURFACE") {
+			kind = "codex"
+			if value := os.Getenv("CMUX_FAKE_CODEX_THREAD"); value != "" {
+				session = value
+			}
+			if value := os.Getenv("CMUX_FAKE_CODEX_CWD"); value != "" {
+				cwd = value
+			}
+		}
+		if dir := os.Getenv("CMUX_FAKE_API_DIR"); dir != "" {
+			if data, err := os.ReadFile(filepath.Join(dir, surface+"-api-session")); err == nil {
+				session = string(data)
+			}
+		}
+		if dir := os.Getenv("CMUX_FAKE_NEW_SESSION_DIR"); dir != "" {
+			if data, err := os.ReadFile(filepath.Join(dir, surface+"-ready")); err == nil {
+				session += "_fresh_" + string(data)
+			}
+		}
 		ref := os.Getenv("CMUX_FAKE_SURFACE_REF")
 		if os.Getenv("CMUX_FAKE_SURFACE_REF_BY_ID") == "1" {
 			ref = "surface:8" + surface[len(surface)-1:]
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"surface_ref": ref, "workspace_ref": os.Getenv("CMUX_FAKE_WORKSPACE_REF"),
-			"resume_binding": map[string]any{"kind": "opencode", "checkpoint_id": session, "cwd": os.Getenv("CMUX_FAKE_CWD"),
+			"resume_binding": map[string]any{"kind": kind, "checkpoint_id": session, "cwd": cwd,
 				"launch_command": map[string]string{"executable_path": os.Getenv("CMUX_FAKE_OPENCODE")}},
 		})
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "paste" && os.Args[len(os.Args)-1] == "/new" {
+		path := filepath.Join(os.Getenv("CMUX_FAKE_NEW_SESSION_DIR"), option("--surface"))
+		data, _ := os.ReadFile(path)
+		count, _ := strconv.Atoi(string(data))
+		if err := os.WriteFile(path, []byte(strconv.Itoa(count+1)), 0600); err != nil {
+			panic(err)
+		}
+		fmt.Println("OK")
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "paste" && strings.HasPrefix(os.Args[len(os.Args)-1], "AgentFlow fresh session readiness check.") {
+		path := filepath.Join(os.Getenv("CMUX_FAKE_NEW_SESSION_DIR"), option("--surface"))
+		data, err := os.ReadFile(path)
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(path+"-ready", data, 0600); err != nil {
+			panic(err)
+		}
+		fmt.Println("OK")
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "send" {
@@ -130,6 +188,10 @@ func main() {
 	writeLog(os.Getenv("CMUX_FAKE_LOG"), os.Args[1:])
 	mode := os.Getenv("CMUX_FAKE_MODE")
 	if len(os.Args) > 2 && os.Args[1] == "agent" {
+		if os.Getenv("CMUX_FAKE_REJECT_AGENT_MESSAGES") == "1" {
+			fmt.Fprintln(os.Stderr, "cmux agent message/inbox is forbidden for native workflows")
+			os.Exit(99)
+		}
 		if mode == "message-fail" {
 			fmt.Fprintln(os.Stderr, "fixture send refused")
 			fmt.Println("fixture partial stdout")

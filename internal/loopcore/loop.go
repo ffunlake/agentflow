@@ -21,14 +21,19 @@ var ErrTransition = errors.New("WORKFLOW_INVALID_TRANSITION")
 // Cursor is the durable state after one accepted event. Revision also fences
 // late results from earlier attempts, even when the logical agent is unchanged.
 type Cursor struct {
-	Revision   int64          `json:"revision"`
-	Step       string         `json:"step"`
-	Attempt    int            `json:"attempt"`
-	Attempts   map[string]int `json:"attempts,omitempty"`
-	Phase      string         `json:"phase"`
-	DispatchID string         `json:"dispatch_id,omitempty"`
-	Task       string         `json:"task,omitempty"`
-	Handoff    *Handoff       `json:"handoff,omitempty"`
+	Artifacts   map[string]bool `json:"artifacts,omitempty"`
+	ResumePhase string          `json:"resume_phase,omitempty"`
+	Revision    int64           `json:"revision"`
+	Step        string          `json:"step"`
+	Attempt     int             `json:"attempt"`
+	Attempts    map[string]int  `json:"attempts,omitempty"`
+	Phase       string          `json:"phase"`
+	DispatchID  string          `json:"dispatch_id,omitempty"`
+	Task        string          `json:"task,omitempty"`
+	Instruction string          `json:"instruction,omitempty"`
+	LastAgent   string          `json:"last_agent,omitempty"`
+	Feedback    string          `json:"feedback,omitempty"`
+	Handoff     *Handoff        `json:"handoff,omitempty"`
 }
 
 // Handoff is an explicit agent claim, never an automatic acceptance result.
@@ -39,15 +44,17 @@ type Handoff struct {
 }
 
 type Event struct {
-	ID        string   `json:"id"`
-	Revision  int64    `json:"revision"`
-	Kind      string   `json:"kind"` // start, handoff, approve, changes, retry, blocked, resume
-	Actor     string   `json:"actor"`
-	Task      string   `json:"task,omitempty"` // optional user task on the initial start event
-	MessageID string   `json:"message_id,omitempty"`
-	Handoff   *Handoff `json:"handoff,omitempty"`
-	Accepted  []bool   `json:"accepted,omitempty"` // one explicit judgment per criterion
-	Reason    string   `json:"reason,omitempty"`
+	ID          string   `json:"id"`
+	Revision    int64    `json:"revision"`
+	Kind        string   `json:"kind"` // start, handoff, approve, changes, dispatch, complete, retry, blocked, resume
+	Actor       string   `json:"actor"`
+	Task        string   `json:"task,omitempty"` // optional user task on the initial start event
+	Recipient   string   `json:"recipient,omitempty"`
+	Instruction string   `json:"instruction,omitempty"`
+	MessageID   string   `json:"message_id,omitempty"`
+	Handoff     *Handoff `json:"handoff,omitempty"`
+	Accepted    []bool   `json:"accepted,omitempty"` // one explicit judgment per criterion
+	Reason      string   `json:"reason,omitempty"`
 }
 
 // Intent describes an outbox item; persistence assigns its message identity.
@@ -74,6 +81,15 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 	if err := config.ValidateWorkflow(w, ids, lead); err != nil {
 		return Cursor{}, nil, err
 	}
+	if w.Kind() == config.WorkflowOpenSpec {
+		return advanceOpenSpec(w, lead, current, event)
+	}
+	if w.Kind() == config.WorkflowLeadRouted {
+		return advanceLeadRouted(w, lead, current, event)
+	}
+	if event.Recipient != "" || event.Instruction != "" || current.Instruction != "" || current.LastAgent != "" || current.Feedback != "" {
+		return Cursor{}, nil, ErrTransition
+	}
 	steps := w.RuntimeSteps()
 	next := current
 	next.Handoff = cloneHandoff(current.Handoff)
@@ -86,7 +102,7 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 			break
 		}
 	}
-	dispatch := func(cursor Cursor, purpose string, startTask string) (Cursor, *Intent, error) {
+	dispatch := func(cursor Cursor, purpose string) (Cursor, *Intent, error) {
 		var target config.WorkflowStep
 		for _, s := range steps {
 			if s.ID == cursor.Step {
@@ -109,8 +125,8 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 		instruction := target.Instruction
 		if w.Kind() == config.WorkflowPipeline {
 			instruction = cursor.Task
-		} else if strings.TrimSpace(startTask) != "" {
-			instruction = startTask
+		} else if strings.TrimSpace(cursor.Task) != "" {
+			instruction = "Original task:\n" + cursor.Task + "\n\nStep instruction:\n" + target.Instruction
 		}
 		return cursor, &Intent{Revision: cursor.Revision, Recipient: recipient, Purpose: purpose, Step: cursor.Step, Attempt: cursor.Attempt,
 			Instruction: instruction, Acceptance: append([]string{}, target.Acceptance...), HandoffRequired: target.HandoffRequired,
@@ -123,11 +139,11 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 		if !zeroCursor(current) || event.Kind != "start" || event.Actor != lead || event.MessageID != "" {
 			return Cursor{}, nil, ErrTransition
 		}
-		next.Step, next.Attempt, next.Phase = w.Entry, 1, Executing
+		next.Step, next.Attempt, next.Phase, next.Task = w.Entry, 1, Executing, event.Task
 		if w.Kind() == config.WorkflowApproval {
 			next.Attempts = map[string]int{w.Entry: 1}
 		}
-		return dispatch(next, "execute", event.Task)
+		return dispatch(next, "execute")
 	}
 	// A completed workflow is a reusable team, not a one-shot run. Preserve the
 	// monotonic revision fence while starting the next user task from entry.
@@ -135,12 +151,12 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 		if event.Kind != "start" || event.Actor != lead || event.MessageID != "" {
 			return Cursor{}, nil, ErrTransition
 		}
-		next.Step, next.Attempt, next.Phase, next.DispatchID, next.Handoff = w.Entry, 1, Executing, "", nil
+		next.Step, next.Attempt, next.Phase, next.DispatchID, next.Handoff, next.Task = w.Entry, 1, Executing, "", nil, event.Task
 		next.Attempts = nil
 		if w.Kind() == config.WorkflowApproval {
 			next.Attempts = map[string]int{w.Entry: 1}
 		}
-		return dispatch(next, "execute", event.Task)
+		return dispatch(next, "execute")
 	}
 	if step.ID == "" || current.Attempt < 1 || current.Attempt > step.MaxAttempts ||
 		(current.Phase != Executing && current.Phase != Reviewing && current.Phase != Paused) {
@@ -172,7 +188,7 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 			return Cursor{}, nil, ErrTransition
 		}
 		next.Handoff, next.Phase = cloneHandoff(event.Handoff), Reviewing
-		return dispatch(next, "review", "")
+		return dispatch(next, "review")
 	case "approve":
 		if current.Phase != Reviewing || !validHandoff(current.Handoff) || len(event.Accepted) != len(step.Acceptance) {
 			return Cursor{}, nil, ErrTransition
@@ -197,7 +213,7 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 		} else {
 			next.Attempt = 1
 		}
-		return dispatch(next, "execute", "")
+		return dispatch(next, "execute")
 	case "blocked":
 		if strings.TrimSpace(event.Reason) == "" {
 			return Cursor{}, nil, ErrTransition
@@ -219,7 +235,7 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 			if !ok {
 				return next, nil, nil
 			}
-			return dispatch(next, "execute", "")
+			return dispatch(next, "execute")
 		}
 		return repeatStep(w, next, steps, dispatch)
 	case "retry", "resume":
@@ -233,7 +249,7 @@ func Advance(w *config.Workflow, lead string, current Cursor, event Event) (Curs
 }
 
 func advancePipeline(w *config.Workflow, lead string, current Cursor, event Event, steps []config.WorkflowStep,
-	dispatch func(Cursor, string, string) (Cursor, *Intent, error)) (Cursor, *Intent, error) {
+	dispatch func(Cursor, string) (Cursor, *Intent, error)) (Cursor, *Intent, error) {
 	next := current
 	next.Handoff = cloneHandoff(current.Handoff)
 	next.Attempts = cloneAttempts(current.Attempts)
@@ -255,7 +271,7 @@ func advancePipeline(w *config.Workflow, lead string, current Cursor, event Even
 			return Cursor{}, nil, ErrTransition
 		}
 		next.Step, next.Attempt, next.Phase, next.Task, next.DispatchID, next.Handoff = steps[0].ID, 1, Executing, event.Task, "", nil
-		return dispatch(next, "execute", event.Task)
+		return dispatch(next, "execute")
 	}
 	if step.ID == "" || current.Attempt < 1 || current.Attempt > step.MaxAttempts {
 		return Cursor{}, nil, ErrTransition
@@ -278,7 +294,7 @@ func advancePipeline(w *config.Workflow, lead string, current Cursor, event Even
 			return next, nil, nil
 		}
 		next.Step, next.Attempt, next.Phase = step.Next, 1, Executing
-		return dispatch(next, "execute", "")
+		return dispatch(next, "execute")
 	case "blocked":
 		if strings.TrimSpace(event.Reason) == "" {
 			return Cursor{}, nil, ErrTransition
@@ -295,7 +311,7 @@ func advancePipeline(w *config.Workflow, lead string, current Cursor, event Even
 		}
 		next.Attempt++
 		next.Phase = Executing
-		return dispatch(next, "execute", "")
+		return dispatch(next, "execute")
 	default:
 		return Cursor{}, nil, ErrTransition
 	}
@@ -314,7 +330,7 @@ func validHandoff(h *Handoff) bool {
 }
 
 func repeatStep(w *config.Workflow, next Cursor, steps []config.WorkflowStep,
-	dispatch func(Cursor, string, string) (Cursor, *Intent, error)) (Cursor, *Intent, error) {
+	dispatch func(Cursor, string) (Cursor, *Intent, error)) (Cursor, *Intent, error) {
 	if w.Kind() == config.WorkflowApproval {
 		next.DispatchID, next.Phase = "", Executing
 		var ok bool
@@ -322,7 +338,7 @@ func repeatStep(w *config.Workflow, next Cursor, steps []config.WorkflowStep,
 		if !ok {
 			return next, nil, nil
 		}
-		return dispatch(next, "execute", "")
+		return dispatch(next, "execute")
 	}
 	var step config.WorkflowStep
 	for _, candidate := range steps {
@@ -334,14 +350,14 @@ func repeatStep(w *config.Workflow, next Cursor, steps []config.WorkflowStep,
 	if step.ID == "" {
 		return Cursor{}, nil, ErrTransition
 	}
-	next.Handoff, next.DispatchID = nil, ""
+	next.DispatchID = ""
 	if next.Attempt == step.MaxAttempts {
 		next.Phase = Exhausted
 		return next, nil, nil
 	}
 	next.Attempt++
 	next.Phase = Executing
-	return dispatch(next, "execute", "")
+	return dispatch(next, "execute")
 }
 
 func enterApprovalStep(cursor Cursor, id string, steps []config.WorkflowStep) (Cursor, bool) {
@@ -369,7 +385,118 @@ func enterApprovalStep(cursor Cursor, id string, steps []config.WorkflowStep) (C
 
 func zeroCursor(cursor Cursor) bool {
 	return cursor.Revision == 0 && cursor.Step == "" && cursor.Attempt == 0 && len(cursor.Attempts) == 0 &&
-		cursor.Phase == "" && cursor.DispatchID == "" && cursor.Task == "" && cursor.Handoff == nil
+		cursor.Phase == "" && cursor.DispatchID == "" && cursor.Task == "" && cursor.Instruction == "" && cursor.LastAgent == "" && cursor.Feedback == "" && cursor.Handoff == nil && len(cursor.Artifacts) == 0 && cursor.ResumePhase == ""
+}
+
+func advanceLeadRouted(w *config.Workflow, lead string, current Cursor, event Event) (Cursor, *Intent, error) {
+	next := current
+	next.Attempts = cloneAttempts(current.Attempts)
+	next.Handoff = cloneHandoff(current.Handoff)
+	next.Revision++
+	allowed := func(id string) bool {
+		for _, worker := range w.Workers {
+			if worker == id {
+				return true
+			}
+		}
+		return false
+	}
+	coordinate := func(cursor Cursor, reason string) (Cursor, *Intent, error) {
+		cursor.DispatchID = ""
+		text := "Original task:\n" + cursor.Task + "\n\nAvailable workers: " + strings.Join(w.Workers, ", ") + "\n\nChoose one worker and return kind=dispatch with recipient and a scoped instruction, or return kind=complete if the task is finished."
+		if cursor.LastAgent != "" {
+			text += "\n\nLast report from " + cursor.LastAgent + ". Previous assignment:\n" + cursor.Instruction
+		}
+		if cursor.Handoff != nil {
+			text += "\n\nLatest handoff:\n" + cursor.Handoff.Summary + "\nNext suggestion: " + cursor.Handoff.Next + "\nEvidence: " + strings.Join(cursor.Handoff.Evidence, ", ")
+		}
+		if cursor.Feedback != "" {
+			text += "\n\nLatest feedback or pause reason:\n" + cursor.Feedback
+		}
+		if reason != "" {
+			text += "\n\nResume decision:\n" + reason
+		}
+		return cursor, &Intent{Revision: cursor.Revision, Recipient: lead, Purpose: "coordinate", Step: "coordinate", Attempt: cursor.Attempt,
+			Instruction: text, Handoff: cloneHandoff(cursor.Handoff), Reason: reason}, nil
+	}
+	assign := func(cursor Cursor, recipient, instruction string) (Cursor, *Intent, error) {
+		if !allowed(recipient) || strings.TrimSpace(instruction) == "" || strings.ContainsRune(instruction, '\x00') {
+			return Cursor{}, nil, ErrTransition
+		}
+		cursor.Step, cursor.Phase, cursor.Attempt = recipient, Executing, 1
+		cursor.Instruction, cursor.Feedback, cursor.DispatchID = instruction, "", ""
+		text := "Original task:\n" + cursor.Task + "\n\nYour assignment:\n" + instruction
+		if cursor.Handoff != nil {
+			text += "\n\nPrevious worker handoff:\n" + cursor.Handoff.Summary + "\nNext suggestion: " + cursor.Handoff.Next + "\nEvidence: " + strings.Join(cursor.Handoff.Evidence, ", ")
+		}
+		if cursor.LastAgent != "" {
+			text += "\n\nPrevious result from " + cursor.LastAgent + "."
+		}
+		return cursor, &Intent{Revision: cursor.Revision, Recipient: recipient, Purpose: "work", Step: recipient, Attempt: cursor.Attempt,
+			Instruction: text, HandoffRequired: true, Handoff: cloneHandoff(cursor.Handoff)}, nil
+	}
+	if current.Revision == 0 || current.Phase == Completed {
+		if (current.Revision == 0 && !zeroCursor(current)) || (current.Revision > 0 && current.Phase != Completed) || event.Kind != "start" || event.Actor != lead ||
+			event.MessageID != "" || strings.TrimSpace(event.Task) == "" || event.Recipient != "" || event.Instruction != "" || event.Handoff != nil || len(event.Accepted) != 0 || event.Reason != "" {
+			return Cursor{}, nil, ErrTransition
+		}
+		next.Step, next.Attempt, next.Phase, next.Task = "coordinate", 0, Reviewing, event.Task
+		next.Instruction, next.LastAgent, next.Feedback, next.Handoff, next.DispatchID, next.Attempts = "", "", "", nil, "", nil
+		return coordinate(next, "")
+	}
+	if current.Phase == Reviewing && current.Step == "coordinate" && event.Actor == lead && current.DispatchID != "" && event.MessageID == current.DispatchID {
+		switch event.Kind {
+		case "dispatch":
+			if event.Task != "" || event.Handoff != nil || len(event.Accepted) != 0 || event.Reason != "" {
+				return Cursor{}, nil, ErrTransition
+			}
+			return assign(next, event.Recipient, event.Instruction)
+		case "complete":
+			if event.Task != "" || event.Recipient != "" || event.Instruction != "" || event.Handoff != nil || len(event.Accepted) != 0 || event.Reason != "" {
+				return Cursor{}, nil, ErrTransition
+			}
+			next.Step, next.Phase, next.DispatchID = "done", Completed, ""
+			return next, nil, nil
+		case "blocked":
+			if strings.TrimSpace(event.Reason) == "" || event.Task != "" || event.Recipient != "" || event.Instruction != "" || event.Handoff != nil || len(event.Accepted) != 0 {
+				return Cursor{}, nil, ErrTransition
+			}
+			next.Phase, next.DispatchID, next.Feedback = Paused, "", event.Reason
+			return next, nil, nil
+		default:
+			return Cursor{}, nil, ErrTransition
+		}
+	}
+	if current.Phase == Paused {
+		if event.Kind != "resume" || event.Actor != lead || strings.TrimSpace(event.Reason) == "" || event.MessageID != "" || event.Task != "" ||
+			event.Recipient != "" || event.Instruction != "" || event.Handoff != nil || len(event.Accepted) != 0 {
+			return Cursor{}, nil, ErrTransition
+		}
+		next.Step, next.Phase, next.DispatchID = "coordinate", Reviewing, ""
+		return coordinate(next, event.Reason)
+	}
+	if current.Phase != Executing || !allowed(current.Step) || event.Actor != current.Step || current.DispatchID == "" || event.MessageID != current.DispatchID {
+		return Cursor{}, nil, ErrTransition
+	}
+	if event.Task != "" || event.Recipient != "" || event.Instruction != "" || len(event.Accepted) != 0 {
+		return Cursor{}, nil, ErrTransition
+	}
+	switch event.Kind {
+	case "handoff":
+		if !validHandoff(event.Handoff) || event.Reason != "" {
+			return Cursor{}, nil, ErrTransition
+		}
+		next.Handoff, next.Feedback = cloneHandoff(event.Handoff), ""
+	case "retry", "blocked":
+		if strings.TrimSpace(event.Reason) == "" || event.Handoff != nil {
+			return Cursor{}, nil, ErrTransition
+		}
+		next.Feedback = event.Reason
+	default:
+		return Cursor{}, nil, ErrTransition
+	}
+	next.LastAgent, next.Step, next.Phase = event.Actor, "coordinate", Reviewing
+	return coordinate(next, "")
 }
 
 func cloneAttempts(attempts map[string]int) map[string]int {

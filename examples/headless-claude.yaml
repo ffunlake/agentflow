@@ -1,4 +1,6 @@
 # Logical roles: --headless-claude runs bounded foreground print-mode children.
+# Claude is supported here only through the matching headless flag, not as a
+# visible cmux workflow recipient.
 # Requires Claude Code 2.1.318 protocol; strict --bare is the default and never
 # reads OAuth/keychain. No login is performed. To explicitly reuse CLI-managed
 # OAuth, set args: ["--safe-mode"] on EACH Claude agent before creating the run.

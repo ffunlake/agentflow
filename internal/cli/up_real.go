@@ -22,6 +22,7 @@ import (
 
 type realUpOptions struct {
 	runID, runDir, window, workspace, surface, nativeBinary, cmuxBinary, task string
+	orcaBinary                                                                string
 	timeout                                                                   time.Duration
 	headless                                                                  bool
 	headlessOpenCode                                                          bool
@@ -75,8 +76,16 @@ func runRealUp(file, tool string, o realUpOptions, asJSON bool, stdout, stderr i
 	if err != nil {
 		return failure("LAYOUT_INVALID", "layout", err)
 	}
-	if o.isHeadless() && (o.window != "" || o.workspace != "" || o.surface != "" || o.cmuxBinary != "") {
+	if o.isHeadless() && (o.window != "" || o.workspace != "" || o.surface != "" || o.cmuxBinary != "" || o.orcaBinary != "") {
 		return failure("HEADLESS_OPTIONS_INVALID", "up.headless", errors.New("headless up does not accept cmux target flags"))
+	}
+	if !o.isHeadless() && ((resolved.Terminal == "orca" && (o.window != "" || o.cmuxBinary != "")) || (resolved.Terminal != "orca" && o.orcaBinary != "")) {
+		return failure("UP_OPTIONS_INVALID", "up.terminal", errors.New("terminal binary/target flags must match terminal: cmux or terminal: orca"))
+	}
+	if !o.isHeadless() && resolved.Workflow != nil {
+		if _, err := runtime.NativeWorkflowRecipients(resolved); err != nil {
+			return failure("NATIVE_WORKFLOW_UNSUPPORTED", "workflow", err)
+		}
 	}
 	maxStartup := 90 * time.Second
 	if o.isHeadless() {
@@ -119,7 +128,13 @@ func runRealUp(file, tool string, o realUpOptions, asJSON bool, stdout, stderr i
 			return failure("UP_NATIVE_UNAVAILABLE", "up.native", err)
 		}
 	}
-	if !o.isHeadless() && o.cmuxBinary == "" {
+	if !o.isHeadless() && resolved.Terminal == "orca" && o.orcaBinary == "" {
+		o.orcaBinary, err = runtime.NativeExecutable("orca")
+		if err != nil {
+			return failure("UP_ORCA_UNAVAILABLE", "up.orca", fmt.Errorf("Orca CLI not found: install Orca (brew install --cask stablyai/orca/orca), register the CLI in Orca Settings, or pass --orca-binary /absolute/path/to/orca: %w", err))
+		}
+	}
+	if !o.isHeadless() && resolved.Terminal == "cmux" && o.cmuxBinary == "" {
 		o.cmuxBinary, err = runtime.NativeExecutable("cmux")
 		if err != nil {
 			return failure("UP_CMUX_UNAVAILABLE", "up.cmux", err)
@@ -162,9 +177,13 @@ func runRealUp(file, tool string, o realUpOptions, asJSON bool, stdout, stderr i
 			}
 			binaries[name] = binary
 		}
-		options.CMUX = &runtime.CMUXWorkspaceOptions{WindowID: o.window, CMUXBinary: o.cmuxBinary, ToolBinaries: binaries}
+		if resolved.Terminal == "orca" {
+			options.Orca = &runtime.OrcaWorkspaceOptions{Binary: o.orcaBinary, ToolBinaries: binaries}
+		} else {
+			options.CMUX = &runtime.CMUXWorkspaceOptions{WindowID: o.window, CMUXBinary: o.cmuxBinary, ToolBinaries: binaries}
+		}
 	}
-	if options.CMUX != nil && autoStartCMUXWorkflow(plan) && strings.TrimSpace(o.task) != "" {
+	if (options.CMUX != nil || options.Orca != nil) && autoStartCMUXWorkflow(plan) && strings.TrimSpace(o.task) != "" {
 		if err := persistInitialWorkflowTask(dir, o.task); err != nil {
 			return failure("UP_TASK_WRITE_FAILED", "up.workflow", err)
 		}
@@ -180,18 +199,25 @@ func runRealUp(file, tool string, o realUpOptions, asJSON bool, stdout, stderr i
 	if startErr != nil {
 		return writeUpResult(started, asJSON, stdout, stderr)
 	}
-	if options.CMUX != nil {
+	if options.CMUX != nil || options.Orca != nil {
 		// A workflow-bearing cmux run owns the transport from startup. Without a
 		// task it stays idle until the managed main seat starts one from natural
 		// language; with --task the first dispatch is sent immediately.
 		if autoStartCMUXWorkflow(plan) {
-			transport, err := coordinator.OpenCMUXTransport(ctx, dir, o.runID, o.cmuxBinary)
+			var transport *coordinator.Coordinator
+			if options.Orca != nil {
+				transport, err = coordinator.OpenOrcaTransport(ctx, dir, o.runID, o.orcaBinary)
+			} else {
+				transport, err = coordinator.OpenCMUXTransport(ctx, dir, o.runID, o.cmuxBinary)
+			}
 			if err != nil {
 				started.Status = "FAILED"
 				started.Diagnostics = append(started.Diagnostics, runtime.Diagnostic{Code: "COORDINATOR_START_FAILED", Path: "coordinator", Message: err.Error()})
 				return writeUpResult(started, asJSON, stdout, stderr)
 			}
 			started.CoordinatorReady = true
+			started.RuntimeCommunication = transport.RuntimeCommunication()
+			transport.AutomateWorkflows()
 			started.SocketPath = filepath.Join(dir, "ipc.sock")
 			serveDone := make(chan error, 1)
 			go func() { serveDone <- transport.Serve(ctx) }()
@@ -269,6 +295,12 @@ func writeUpResult(r coordinator.UpResult, asJSON bool, stdout, stderr io.Writer
 			fmt.Fprintf(&text, "Window: %s (%s)\nWorkspace: %s (%s)\nRegistration: %s\n", r.CMUX.WindowRef, r.CMUX.WindowID, r.CMUX.WorkspaceRef, r.CMUX.WorkspaceID, r.Registration)
 			for _, surface := range r.CMUX.Surfaces {
 				fmt.Fprintf(&text, "Agent: %s tool=%s surface=%s (%s)\n", surface.AgentID, surface.Tool, surface.SurfaceRef, surface.SurfaceID)
+			}
+		}
+		if r.Orca != nil {
+			fmt.Fprintf(&text, "Terminal: orca\nWorkspace: %s\nTab: %s\nRegistration: %s\n", r.Orca.WorktreeID, r.Orca.TabID, r.Registration)
+			for _, surface := range r.Orca.Surfaces {
+				fmt.Fprintf(&text, "Agent: %s tool=%s terminal=%s leaf=%s\n", surface.AgentID, surface.Tool, surface.Handle, surface.LeafID)
 			}
 		}
 		code = writeTeamOutput(stdout, stderr, text.String())

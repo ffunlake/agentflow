@@ -14,12 +14,14 @@ import (
 // WorkflowParams excludes identity and request/message IDs: the envelope and
 // existing reply route supply those. Revision is always an explicit fence.
 type WorkflowParams struct {
-	Revision int64             `json:"revision"`
-	Kind     string            `json:"kind"`
-	Task     string            `json:"task,omitempty"`
-	Handoff  *loopcore.Handoff `json:"handoff,omitempty"`
-	Accepted []bool            `json:"accepted,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
+	Revision    int64             `json:"revision"`
+	Kind        string            `json:"kind"`
+	Task        string            `json:"task,omitempty"`
+	Recipient   string            `json:"recipient,omitempty"`
+	Instruction string            `json:"instruction,omitempty"`
+	Handoff     *loopcore.Handoff `json:"handoff,omitempty"`
+	Accepted    []bool            `json:"accepted,omitempty"`
+	Reason      string            `json:"reason,omitempty"`
 }
 
 func validateWorkflowParams(raw json.RawMessage, p *WorkflowParams) error {
@@ -29,7 +31,7 @@ func validateWorkflowParams(raw json.RawMessage, p *WorkflowParams) error {
 	var outer map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &outer)
 	value := outer["workflow"]
-	if err := validateParamsObject(value, map[string]bool{"revision": true, "kind": true, "task": true, "handoff": true, "accepted": true, "reason": true}); err != nil {
+	if err := validateParamsObject(value, map[string]bool{"revision": true, "kind": true, "task": true, "recipient": true, "instruction": true, "handoff": true, "accepted": true, "reason": true}); err != nil {
 		return err
 	}
 	var fields map[string]json.RawMessage
@@ -46,7 +48,8 @@ func validateWorkflowParams(raw json.RawMessage, p *WorkflowParams) error {
 func workflowEvent(req ipc.Request, p Params) loopcore.Event {
 	w := p.Workflow
 	return loopcore.Event{ID: req.RequestID, Actor: req.Actor.AgentID, MessageID: p.MessageID,
-		Revision: w.Revision, Kind: w.Kind, Task: w.Task, Handoff: w.Handoff, Accepted: w.Accepted, Reason: w.Reason}
+		Revision: w.Revision, Kind: w.Kind, Task: w.Task, Recipient: w.Recipient, Instruction: w.Instruction,
+		Handoff: w.Handoff, Accepted: w.Accepted, Reason: w.Reason}
 }
 
 func workflowControl(ctx context.Context, db *store.Store, runner *runtime.WorkflowRunner, req ipc.Request, p Params) (any, error) {
@@ -88,6 +91,12 @@ func workflowReply(ctx context.Context, db *store.Store, runner *runtime.Workflo
 func workflowRunResult(r runtime.WorkflowRunResult, err error) Result {
 	out := workflowResult(r.Workflow, err)
 	out.Dispatch = r.Dispatch
+	if r.SessionAPI && err == nil && r.DispatchError == nil {
+		out.RuntimeCommunication = "VERIFIED"
+	}
+	if r.SessionAPI && r.DispatchError != nil {
+		out.RuntimeCommunication = "FAILED"
+	}
 	out.WorkflowCurrent = r.Current
 	out.AwaitingActor = r.AwaitingActor
 	if r.ActionRequested {

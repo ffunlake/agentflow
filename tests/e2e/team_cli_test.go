@@ -151,7 +151,7 @@ func TestTeamCLIProcess(t *testing.T) {
 		for _, want := range []string{
 			"Configuration: " + yamlFile, "Lead: main", "Context directory: " + filepath.Join(root, ".agentflow/context"),
 			"main: tool=codex", "builder: tool=opencode", "reviewer: tool=opencode", "permissions=full", "session=persistent",
-			"cwd: /Users/funlake/Projects/okra-wiki", "role=", "prompt:", "判断工作可行性", "split: horizontal ratio=0.4", "split: vertical ratio=0.5",
+			"cwd: " + root, "role=", "prompt:", "判断工作可行性", "split: horizontal ratio=0.4", "split: vertical ratio=0.5",
 		} {
 			if !strings.Contains(result.stdout, want) {
 				t.Errorf("plan missing %q: %s", want, result.stdout)

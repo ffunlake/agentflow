@@ -1,0 +1,40 @@
+# Visible cmux workflow; Claude Code 2.1.336 native inbox + managed hooks.
+# Uses normal CLI authentication. Leave Claude args empty and use persistent.
+# Real socket/failure reporting passed; model completion was blocked by HTTP 403.
+version: 1
+name: native-claude-team
+terminal: cmux
+lead: main
+context_dir: ../.agentflow/context
+
+defaults:
+  cwd: ..
+  permissions: default
+  session: persistent
+
+agents:
+  main:
+    tool: opencode
+    role: Coordinator
+    permissions: full
+    prompt: |
+      Delegate the current task to the Claude worker through AgentFlow.
+      Check its evidence and report the result or the exact blocker.
+  builder:
+    tool: claude
+    role: Implementation
+    prompt: |
+      Perform only the current AgentFlow dispatch in this visible session.
+      Return the requested workflow JSON with concrete verification evidence.
+
+layout:
+  split: columns
+  ratio: 0.5
+  children:
+    - agent: main
+    - agent: builder
+
+workflow:
+  type: pipeline
+  flow: main -> builder -> main
+  max_attempts: 2

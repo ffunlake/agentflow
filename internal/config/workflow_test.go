@@ -255,6 +255,41 @@ func TestWorkflowExamplesAndSingleStep(t *testing.T) {
 	}
 }
 
+func TestLeadRoutedWorkflowConfigFreeze(t *testing.T) {
+	c := loadText(t, workflowSource(`{"type":"lead_routed","workers":["reviewer"]}`))
+	r, err := Resolve(c, ResolveOptions{})
+	if err != nil || r.Workflow.Kind() != WorkflowLeadRouted || !reflect.DeepEqual(r.Workflow.ParticipantIDs(), []string{"reviewer"}) {
+		t.Fatalf("lead-routed config did not freeze its worker pool: resolved=%+v err=%v", r, err)
+	}
+	encoded, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip Resolved
+	err = json.Unmarshal(encoded, &roundTrip)
+	if err != nil || roundTrip.Workflow.Kind() != WorkflowLeadRouted || !reflect.DeepEqual(roundTrip.Workflow.Workers, []string{"reviewer"}) {
+		t.Fatalf("lead-routed config did not round-trip: workflow=%+v err=%v", roundTrip.Workflow, err)
+	}
+}
+
+func TestLeadRoutedWorkflowRejectsInvalidWorkerPools(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, message string
+		workers             []string
+	}{
+		{"empty", "workflow.workers", "at least one", nil},
+		{"unknown", "workflow.workers[0]", "unknown agent", []string{"missing"}},
+		{"lead", "workflow.workers[0]", "configured lead", []string{"main"}},
+		{"duplicate", "workflow.workers[1]", "duplicate worker", []string{"reviewer", "reviewer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := loadText(t, workflowSource(`{"type":"lead_routed","workers":["reviewer"]}`))
+			c.Workflow.Workers = tc.workers
+			requireField(t, Validate(c), tc.path, tc.message)
+		})
+	}
+}
+
 func TestApprovalWorkflowExamplesAndReturnTargets(t *testing.T) {
 	var first *Resolved
 	for _, ext := range []string{"yaml", "json"} {

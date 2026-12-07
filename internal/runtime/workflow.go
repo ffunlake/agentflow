@@ -5,20 +5,59 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"time"
 
 	"agentflow/internal/ipc"
 	"agentflow/internal/loopcore"
 	"agentflow/internal/store"
 )
 
-// WorkflowRunner consumes only the dispatch produced by a newly accepted event.
-// It has no worker loop, retry scheduler or native event collector. Adapters must
-// return submission evidence before reporting events through the existing IPC.
+// WorkflowRunner binds durable workflow events to native dispatch and collection.
+// Managed CMUX owners can continue accepted work independently of IPC callers.
 type WorkflowRunner struct {
 	sessions       *SessionCoordinator
 	transport      WorkflowTransportAdapter
 	yieldLeadActor bool
 	mu             sync.Mutex
+	automatic      bool
+	active         bool
+	lastAutomatic  WorkflowRunResult
+}
+
+// ErrWorkflowPending means a submitted turn has not completed yet.
+var ErrWorkflowPending = errors.New("workflow result pending")
+
+// EnableAutomatic continues accepted work when a managed coordinator reopens.
+// Durable submission claims and native message correlation still prevent replay.
+func (r *WorkflowRunner) EnableAutomatic() {
+	r.automatic = true
+	r.active = r.UsesSessionAPI()
+}
+
+func (r *WorkflowRunner) UsesSessionAPI() bool {
+	managed, ok := r.sessions.submit.(interface{ ManagedSessionAPI() bool })
+	return ok && managed.ManagedSessionAPI()
+}
+
+func (r *WorkflowRunner) RunAutomatic(ctx context.Context, actor ipc.Actor) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		r.mu.Lock()
+		if r.active {
+			out, err := r.status(ctx, actor)
+			if err == nil {
+				r.drain(ctx, actor, &out)
+				r.lastAutomatic = out
+			}
+		}
+		r.mu.Unlock()
+	}
 }
 
 // WorkflowTransportAdapter addresses already launched surfaces. Dispatch claims
@@ -43,6 +82,7 @@ type WorkflowRunResult struct {
 	Current         *loopcore.Cursor // latest cursor after native result collection
 	ActionRequested bool             // this call crossed a native action claim, not historical SENT
 	AwaitingActor   bool             // the dispatch is addressed to the lead; let that seat handle it
+	SessionAPI      bool             // this runner verified the visible OpenCode API binding
 }
 
 // WorkflowResultAdapter collects a previously completed native turn. It must not
@@ -55,7 +95,8 @@ func NewWorkflowRunner(sessions *SessionCoordinator) (*WorkflowRunner, error) {
 	if sessions == nil || sessions.db == nil {
 		return nil, errors.New("workflow runner requires a session coordinator")
 	}
-	_, yieldLead := sessions.submit.(*CMUXOpenCode)
+	managed, yieldLead := sessions.submit.(interface{ ManagedSessionAPI() bool })
+	yieldLead = yieldLead && managed.ManagedSessionAPI()
 	return &WorkflowRunner{sessions: sessions, yieldLeadActor: yieldLead}, nil
 }
 
@@ -89,7 +130,8 @@ func (r *WorkflowRunner) tick(ctx context.Context, actor ipc.Actor, event loopco
 		saved, err = db.ReplyWorkflowWithSessions(ctx, store.MessageCommand{Actor: messageActor(actor),
 			RequestID: reply.RequestID, Kind: "reply", ReplyTo: reply.MessageID, Body: reply.Body, ReportStatus: reply.Status}, event)
 	}
-	out := WorkflowRunResult{Workflow: saved}
+	sessionAPI := r.UsesSessionAPI()
+	out := WorkflowRunResult{Workflow: saved, SessionAPI: sessionAPI}
 	if err != nil {
 		return out, err
 	}
@@ -99,6 +141,22 @@ func (r *WorkflowRunner) tick(ctx context.Context, actor ipc.Actor, event loopco
 		return out, nil
 	}
 	m := saved.Message
+	if r.automatic {
+		r.active = true
+		r.lastAutomatic = WorkflowRunResult{}
+		c := saved.Cursor
+		out.Current = &c
+		// Workflow outbox messages are sent by the lead. A self-addressed
+		// dispatch transfers control to that lead immediately upon commit.
+		out.AwaitingActor = r.yieldLeadActor && m.Recipient == m.Sender
+		return out, nil
+	}
+	if r.yieldLeadActor && m.Recipient == actor.AgentID && workflowPurpose(m) == "coordinate" {
+		out.Dispatch = &store.MessageRecord{Message: *m}
+		c := saved.Cursor
+		out.Current, out.AwaitingActor = &c, true
+		return out, nil
+	}
 	if r.transport != nil {
 		record, claimed, err := r.transport.Dispatch(ctx, ipc.Actor{RunID: m.RunID, AgentID: m.Sender, Generation: m.SenderGeneration}, m.ID)
 		out.DispatchError, out.ActionRequested = err, claimed
@@ -121,23 +179,36 @@ func (r *WorkflowRunner) tick(ctx context.Context, actor ipc.Actor, event loopco
 	return out, nil
 }
 
-// Drain explicitly resumes one current outbox/result after restart. CMUX
-// callers poll through the CLI; opening a coordinator and exact event replays
-// never implicitly drain old work.
+func workflowPurpose(m *store.Message) string {
+	if m == nil {
+		return ""
+	}
+	var intent loopcore.Intent
+	if json.Unmarshal([]byte(m.Body), &intent) != nil {
+		return ""
+	}
+	return intent.Purpose
+}
+
+// Drain waits on the current outbox/result; the CLI also exposes it as wait.
+// Explicit event replays return their original receipt and do not resubmit work.
 func (r *WorkflowRunner) Drain(ctx context.Context, actor ipc.Actor, revision int64) (WorkflowRunResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out, err := r.Status(ctx, actor)
+	out, err := r.status(ctx, actor)
 	if err != nil {
 		return out, err
 	}
 	if out.Workflow.Cursor.Revision != revision {
 		c := out.Workflow.Cursor
-		if revision < c.Revision && (c.Phase == loopcore.Completed || c.Phase == loopcore.Paused || c.Phase == loopcore.Exhausted) {
+		if revision < c.Revision && (r.automatic || c.Phase == loopcore.Completed || c.Phase == loopcore.Paused || c.Phase == loopcore.Exhausted) {
 			out.Current = &c
 			return out, nil
 		}
 		return WorkflowRunResult{}, loopcore.ErrTransition
+	}
+	if r.automatic {
+		r.active = true
 	}
 	r.drain(ctx, actor, &out)
 	return out, nil
@@ -145,6 +216,23 @@ func (r *WorkflowRunner) Drain(ctx context.Context, actor ipc.Actor, revision in
 
 // Status returns the current cursor without collecting or submitting work.
 func (r *WorkflowRunner) Status(ctx context.Context, actor ipc.Actor) (WorkflowRunResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out, err := r.status(ctx, actor)
+	if err == nil && out.Current.DispatchID != "" {
+		work, readErr := r.sessions.db.SessionWork(ctx, out.Current.DispatchID)
+		if readErr != nil {
+			return out, readErr
+		}
+		out.Dispatch = &work.Record
+	}
+	if err == nil && r.lastAutomatic.Current != nil && r.lastAutomatic.Current.Revision == out.Current.Revision {
+		out.DispatchError = r.lastAutomatic.DispatchError
+	}
+	return out, err
+}
+
+func (r *WorkflowRunner) status(ctx context.Context, actor ipc.Actor) (WorkflowRunResult, error) {
 	if err := r.sessions.db.ValidateMessageActor(ctx, messageActor(actor)); err != nil {
 		return WorkflowRunResult{}, err
 	}
@@ -162,7 +250,18 @@ func (r *WorkflowRunner) Status(ctx context.Context, actor ipc.Actor) (WorkflowR
 	if err != nil {
 		return WorkflowRunResult{}, err
 	}
-	return WorkflowRunResult{Workflow: store.WorkflowResult{Cursor: c}, Current: &c}, nil
+	sessionAPI := r.UsesSessionAPI()
+	out := WorkflowRunResult{Workflow: store.WorkflowResult{Cursor: c}, Current: &c, SessionAPI: sessionAPI}
+	// A lead decision is durable state, not a scheduler observation. Return it
+	// immediately after commit/reopen and even when wait uses an older revision.
+	if r.yieldLeadActor && c.DispatchID != "" && c.Phase != loopcore.Completed && c.Phase != loopcore.Paused && c.Phase != loopcore.Exhausted {
+		m, err := r.sessions.db.GetMessage(ctx, c.DispatchID)
+		if err != nil {
+			return out, err
+		}
+		out.AwaitingActor = m.Recipient == actor.AgentID
+	}
+	return out, nil
 }
 
 func (r *WorkflowRunner) drain(ctx context.Context, actor ipc.Actor, out *WorkflowRunResult) {
@@ -213,11 +312,44 @@ func (r *WorkflowRunner) drain(ctx context.Context, actor ipc.Actor, out *Workfl
 			}
 		}
 		out.Dispatch = &w.Record
+		if !w.SubmissionConfirmed && w.Record.Delivery.Phase == "SUBMIT_REQUESTED" {
+			if resolver, ok := r.sessions.submit.(interface {
+				ResolveSubmission(context.Context, SeatSnapshot, store.Message) (Submission, error)
+			}); ok {
+				submission, err := resolver.ResolveSubmission(ctx, sessionSeat(w.Seat), m)
+				if err != nil {
+					out.DispatchError = err
+					return
+				}
+				if submission.Accepted && submission.Actor == seatActor(sessionSeat(w.Seat)) && submission.Native == sessionSeat(w.Seat).Native && identityText(submission.Channel) {
+					if err := r.sessions.db.ConfirmSessionSubmit(ctx, m.ID, w.Seat, submission.Channel); err != nil {
+						out.DispatchError = err
+						return
+					}
+					w, err = r.sessions.db.SessionWork(ctx, m.ID)
+					if err != nil {
+						out.DispatchError = err
+						return
+					}
+					out.Dispatch = &w.Record
+				}
+			}
+		}
 		if !w.SubmissionConfirmed {
-			out.DispatchError = errors.New("workflow native submission queued or unknown; inspect delivery before continuing")
+			if r.automatic && w.Record.Delivery.Attempt == 0 && (w.Record.Coordination == "SEAT_BUSY" || w.Record.Coordination == "SEAT_QUEUE" || w.Record.Coordination == "INPUT_DRAFT") {
+				return
+			}
+			if w.Failure != "" {
+				out.DispatchError = &store.MessagingError{Code: "WORKFLOW_ACTION_FAILED", Path: "workflow.dispatch", Message: w.Failure}
+			} else {
+				out.DispatchError = errors.New("workflow native submission queued or unknown; inspect delivery before continuing")
+			}
 			return
 		}
 		reply, event, err := collector.WorkflowReply(ctx, sessionSeat(w.Seat), m, c)
+		if errors.Is(err, ErrWorkflowPending) {
+			return
+		}
 		if err == nil {
 			_, err = r.sessions.db.ReplyWorkflowWithSessions(ctx, store.MessageCommand{Actor: messageActor(reply.Actor), RequestID: reply.RequestID,
 				Kind: "reply", ReplyTo: reply.MessageID, Body: reply.Body, ReportStatus: reply.Status}, event)

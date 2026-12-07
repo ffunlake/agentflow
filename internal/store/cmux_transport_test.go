@@ -114,37 +114,41 @@ func TestCMUXUnknownLaunchCannotInventREADYOrSurface(t *testing.T) {
 	}
 }
 
-func TestBindCMUXNativeSessionPromotesOnlyExactOpenCodeSurface(t *testing.T) {
-	s := newTestStore(t)
-	if err := s.CreateRun(t.Context(), Run{RunID: "run-1", ConfigSnapshot: `{}`, ConfigDigest: "digest"}); err != nil {
-		t.Fatal(err)
-	}
-	b := SurfaceRegistration{RunID: "run-1", AgentID: "builder", Generation: 1, Tool: "opencode", LaunchID: "launch", WorkspaceID: "ws", WorkspaceRef: "workspace:1", SurfaceID: "sf-builder", SurfaceRef: "surface:2", Status: "LAUNCHED", NativeReady: "UNVERIFIED"}
-	if err := s.RegisterCMUXSurfaces(t.Context(), []SurfaceRegistration{b}); err != nil {
-		t.Fatal(err)
-	}
-	actor := MessageActor{"run-1", "builder", 1}
-	binding, err := s.CMUXSurface(t.Context(), actor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.BindCMUXNativeSession(t.Context(), actor, binding, "ses_builder"); err != nil {
-		t.Fatal(err)
-	}
-	seat, err := s.GetSeat(t.Context(), actor.RunID, actor.AgentID, actor.Generation)
-	if err != nil || seat.Status != "READY" || seat.NativeSessionID != "ses_builder" {
-		t.Fatal(seat, err)
-	}
-	if err := s.BindCMUXNativeSession(t.Context(), actor, binding, "ses_builder"); err != nil {
-		t.Fatal("exact binding was not idempotent", err)
-	}
-	if err := s.BindCMUXNativeSession(t.Context(), actor, binding, "ses_other"); err == nil {
-		t.Fatal("native session identity changed")
-	}
-	wrong := binding
-	wrong.SurfaceID = "30000000-0000-0000-0000-000000000099"
-	if err := s.BindCMUXNativeSession(t.Context(), actor, wrong, "ses_builder"); err == nil {
-		t.Fatal("wrong surface accepted")
+func TestBindCMUXNativeSessionPromotesOnlyExactNativeSurface(t *testing.T) {
+	for _, tool := range []string{"opencode", "codex"} {
+		t.Run(tool, func(t *testing.T) {
+			s := newTestStore(t)
+			if err := s.CreateRun(t.Context(), Run{RunID: "run-1", ConfigSnapshot: `{}`, ConfigDigest: "digest"}); err != nil {
+				t.Fatal(err)
+			}
+			b := SurfaceRegistration{RunID: "run-1", AgentID: "builder", Generation: 1, Tool: tool, LaunchID: "launch", WorkspaceID: "ws", WorkspaceRef: "workspace:1", SurfaceID: "sf-builder", SurfaceRef: "surface:2", Status: "LAUNCHED", NativeReady: "UNVERIFIED"}
+			if err := s.RegisterCMUXSurfaces(t.Context(), []SurfaceRegistration{b}); err != nil {
+				t.Fatal(err)
+			}
+			actor := MessageActor{"run-1", "builder", 1}
+			binding, err := s.CMUXSurface(t.Context(), actor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.BindCMUXNativeSession(t.Context(), actor, binding, "native-builder"); err != nil {
+				t.Fatal(err)
+			}
+			seat, err := s.GetSeat(t.Context(), actor.RunID, actor.AgentID, actor.Generation)
+			if err != nil || seat.Status != "READY" || seat.NativeSessionID != "native-builder" {
+				t.Fatal(seat, err)
+			}
+			if err := s.BindCMUXNativeSession(t.Context(), actor, binding, "native-builder"); err != nil {
+				t.Fatal("exact binding was not idempotent", err)
+			}
+			if err := s.BindCMUXNativeSession(t.Context(), actor, binding, "native-other"); err == nil {
+				t.Fatal("native session identity changed")
+			}
+			wrong := binding
+			wrong.SurfaceID = "30000000-0000-0000-0000-000000000099"
+			if err := s.BindCMUXNativeSession(t.Context(), actor, wrong, "native-builder"); err == nil {
+				t.Fatal("wrong surface accepted")
+			}
+		})
 	}
 }
 

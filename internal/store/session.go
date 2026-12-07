@@ -12,6 +12,7 @@ type SessionWork struct {
 	Record              MessageRecord
 	Seat                Seat
 	SubmissionConfirmed bool
+	Failure             string
 }
 
 // confirmedSessionSubmission requires native submission evidence independently
@@ -77,7 +78,14 @@ func sessionWork(ctx context.Context, tx *sql.Tx, id string) (SessionWork, error
 		return SessionWork{}, err
 	}
 	confirmed, err := confirmedSessionSubmission(ctx, tx, m, r.Delivery)
-	return SessionWork{Record: r, Seat: seat, SubmissionConfirmed: confirmed && seat.Generation == r.Delivery.TargetGeneration}, err
+	if err != nil {
+		return SessionWork{}, err
+	}
+	var failure string
+	if err := tx.QueryRowContext(ctx, `SELECT last_error FROM deliveries WHERE message_id=? AND target_generation=?`, id, r.Delivery.TargetGeneration).Scan(&failure); err != nil {
+		return SessionWork{}, err
+	}
+	return SessionWork{Record: r, Seat: seat, SubmissionConfirmed: confirmed && seat.Generation == r.Delivery.TargetGeneration, Failure: failure}, nil
 }
 
 func (s *Store) SessionWork(ctx context.Context, id string) (SessionWork, error) {
@@ -159,10 +167,15 @@ func (s *Store) beginSessionAction(ctx context.Context, id string, observed Seat
 		return w, false, tx.Commit()
 	}
 	// A delivery row alone never erases a previously committed native intent.
-	var resetStarted, submitStarted, readyConfirmed bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM journal WHERE message_id = ? AND event IN ('RESET_REQUESTED','RESET_READY')), EXISTS (SELECT 1 FROM journal WHERE message_id = ? AND event IN ('SUBMIT_REQUESTED','MESSAGE_SENT','MESSAGE_ACKED')), EXISTS (SELECT 1 FROM journal WHERE message_id = ? AND event = 'RESET_READY' AND generation = ?)`, id, id, id, r.Delivery.TargetGeneration).Scan(&resetStarted, &submitStarted, &readyConfirmed); err != nil {
+	var resetStarted, readyConfirmed bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM journal WHERE message_id = ? AND event IN ('RESET_REQUESTED','RESET_READY')), EXISTS (SELECT 1 FROM journal WHERE message_id = ? AND event = 'RESET_READY' AND generation = ?)`, id, id, r.Delivery.TargetGeneration).Scan(&resetStarted, &readyConfirmed); err != nil {
 		return w, false, err
 	}
+	var lastSubmitEvent string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event FROM journal WHERE message_id=? AND event IN ('SUBMIT_REQUESTED','SUBMIT_NOT_ATTEMPTED','MESSAGE_SENT','MESSAGE_ACKED') ORDER BY seq DESC LIMIT 1),'')`, id).Scan(&lastSubmitEvent); err != nil {
+		return w, false, err
+	}
+	submitStarted := lastSubmitEvent != "" && lastSubmitEvent != "SUBMIT_NOT_ATTEMPTED"
 	if r.Delivery.Attempt != 0 || submitStarted || (resetStarted && (action == "reset" || r.Delivery.ResetPhase != "READY")) || (r.Delivery.ResetPhase == "READY" && !readyConfirmed) {
 		return w, false, tx.Commit()
 	}
@@ -242,7 +255,7 @@ func (s *Store) beginSessionAction(ctx context.Context, id string, observed Seat
 
 // NoteSessionUnknown leaves the durable intent intact even if the native action
 // may already have happened. It does not authorize another attempt.
-func (s *Store) NoteSessionUnknown(ctx context.Context, id, action string) error {
+func (s *Store) NoteSessionUnknown(ctx context.Context, id, action string, diagnostic ...string) error {
 	if action != "reset" && action != "submit" {
 		return messagingError("INVALID_REQUEST", "session.action", "valid native action required")
 	}
@@ -258,13 +271,51 @@ func (s *Store) NoteSessionUnknown(ctx context.Context, id, action string) error
 	if (action == "reset" && w.Record.Delivery.ResetPhase != "RESET_REQUESTED") || (action == "submit" && w.Record.Delivery.Phase != "SUBMIT_REQUESTED") || w.Record.Coordination == "UNVERIFIED" {
 		return tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET last_error_code = 'UNVERIFIED', updated_at = ? WHERE message_id = ?`, timestamp(time.Time{}), id); err != nil {
+	message := ""
+	if len(diagnostic) > 0 {
+		message = diagnostic[0]
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET last_error_code = 'UNVERIFIED', last_error = ?, updated_at = ? WHERE message_id = ?`, message, timestamp(time.Time{}), id); err != nil {
 		return err
 	}
-	if _, err := appendJournal(ctx, tx, JournalEntry{RunID: w.Seat.RunID, MessageID: id, AgentID: w.Seat.AgentID, Generation: w.Seat.Generation, Event: "SESSION_UNVERIFIED", Details: action + " evidence missing or rejected; no automatic replay"}); err != nil {
+	if _, err := appendJournal(ctx, tx, JournalEntry{RunID: w.Seat.RunID, MessageID: id, AgentID: w.Seat.AgentID, Generation: w.Seat.Generation, Event: "SESSION_UNVERIFIED", Details: action + " evidence missing or rejected; no automatic replay; " + message}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RequeueSessionSubmit releases a submit claim only when the adapter proves no
+// provider mutation occurred. It does not apply to unknown native outcomes.
+func (s *Store) RequeueSessionSubmit(ctx context.Context, id string, observed Seat, coordination string) (MessageRecord, error) {
+	if coordination == "" {
+		coordination = "INPUT_UNVERIFIED"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	defer tx.Rollback()
+	w, err := sessionWork(ctx, tx, id)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	if !sameSession(w.Seat, observed) || w.Record.Delivery.Phase != "SUBMIT_REQUESTED" || w.Seat.Status != "BUSY" || w.Seat.CurrentMessageID != id {
+		return w.Record, messagingError("GENERATION_MISMATCH", "session.submit", "unattempted submit claim no longer matches the current seat")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET phase='QUEUED',attempt=0,last_error_code=?,last_error='',updated_at=? WHERE message_id=?`, coordination, timestamp(time.Time{}), id); err != nil {
+		return w.Record, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE seats SET status='READY',current_message_id=NULL WHERE run_id=? AND agent_id=? AND generation=? AND is_current=1 AND current_message_id=?`, observed.RunID, observed.AgentID, observed.Generation, id); err != nil {
+		return w.Record, err
+	}
+	if _, err := appendJournal(ctx, tx, JournalEntry{RunID: observed.RunID, MessageID: id, AgentID: observed.AgentID, Generation: observed.Generation, Event: "SUBMIT_NOT_ATTEMPTED", Details: coordination}); err != nil {
+		return w.Record, err
+	}
+	w, err = sessionWork(ctx, tx, id)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	return w.Record, tx.Commit()
 }
 
 // ConfirmSessionReset is called only after runtime verifies independent READY

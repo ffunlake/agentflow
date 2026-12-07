@@ -55,6 +55,7 @@ func main() {
 		var intent struct {
 			Purpose    string   `json:"purpose"`
 			Acceptance []string `json:"acceptance"`
+			Attempt    int      `json:"attempt"`
 		}
 		if json.Unmarshal([]byte(first), &intent) == nil && intent.Purpose == "review" {
 			accepted := make([]bool, len(intent.Acceptance))
@@ -63,6 +64,9 @@ func main() {
 			}
 			encoded, _ := json.Marshal(map[string]any{"kind": "approve", "accepted": accepted})
 			response = string(encoded)
+			if os.Getenv("CMUX_FAKE_CHANGES_ONCE") == "1" && intent.Attempt == 1 {
+				response = `{"kind":"changes","reason":"add the missing detail"}`
+			}
 		}
 		write([]any{map[string]string{"text": response}})
 		return
@@ -79,6 +83,12 @@ func main() {
 		return
 	}
 	if strings.Contains(query, "FROM message") && strings.Contains(query, "AND json_extract(data, '$.parentID') =") {
+		if gate := os.Getenv("CMUX_FAKE_RESULT_GATE"); gate != "" {
+			if _, err := os.Stat(gate); err != nil {
+				write([]any{})
+				return
+			}
+		}
 		if _, err := os.Stat(os.Getenv("CMUX_FAKE_ENTER")); err == nil {
 			write([]any{map[string]string{"id": "assistant"}})
 		} else {

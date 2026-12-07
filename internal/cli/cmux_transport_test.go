@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/config"
 	"agentflow/internal/coordinator"
 	"agentflow/internal/store"
 )
@@ -40,7 +41,17 @@ func TestCMUXTransportCLIIPCAndReopen(t *testing.T) {
 	if err := db.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CreateRun(t.Context(), store.Run{RunID: "transport", ConfigSnapshot: `{}`, ConfigDigest: "digest"}); err != nil {
+	source, err := config.Load("../../examples/team.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Workflow = nil
+	resolved, err := config.Resolve(source, config.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configBody, _ := json.Marshal(resolved)
+	if err := db.CreateRun(t.Context(), store.Run{RunID: "transport", ConfigSnapshot: string(configBody), ConfigDigest: resolved.Digest}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.RegisterCMUXSurfaces(t.Context(), []store.SurfaceRegistration{

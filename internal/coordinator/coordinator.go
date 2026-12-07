@@ -64,6 +64,26 @@ type Coordinator struct {
 	server    *ipc.Server
 	closeOnce sync.Once
 	closeErr  error
+	workflow  *runtime.WorkflowRunner
+	lead      ipc.Actor
+	adapter   interface{ Close() error }
+}
+
+// AutomateWorkflows transfers progression to the coordinator's lifetime rather
+// than the lifetime of a lead agent's IPC call. Call before Serve.
+func (c *Coordinator) AutomateWorkflows() {
+	if c.workflow != nil {
+		c.workflow.EnableAutomatic()
+	}
+}
+
+// RuntimeCommunication describes the protocol verified while opening this owner;
+// workflow phase and diagnostics separately describe task progress and failures.
+func (c *Coordinator) RuntimeCommunication() string {
+	if c.workflow != nil && c.workflow.UsesSessionAPI() {
+		return "VERIFIED"
+	}
+	return "UNVERIFIED"
 }
 
 // Open requires an existing private directory, migrated store and matching run.
@@ -151,7 +171,17 @@ func (c *Coordinator) listenWithAdapters(dir string, reset runtime.ResetAdapter,
 // Serve owns shutdown: IPC drains handlers before the store closes and the lock
 // releases. Stop requests only persist intent and do not shut down this process.
 func (c *Coordinator) Serve(ctx context.Context) error {
+	background, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if c.workflow != nil {
+			c.workflow.RunAutomatic(background, c.lead)
+		}
+	}()
 	err := c.server.Serve(ctx)
+	cancel()
+	<-done
 	return errors.Join(err, c.Close())
 }
 
@@ -160,6 +190,9 @@ func (c *Coordinator) Close() error {
 	c.closeOnce.Do(func() {
 		if c.server != nil {
 			c.closeErr = errors.Join(c.closeErr, c.server.Close())
+		}
+		if c.adapter != nil {
+			c.closeErr = errors.Join(c.closeErr, c.adapter.Close())
 		}
 		if c.db != nil {
 			c.closeErr = errors.Join(c.closeErr, c.db.Close())

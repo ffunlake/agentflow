@@ -135,8 +135,9 @@ func workflowTick(t *testing.T, s *Store, e loopcore.Event) WorkflowResult {
 func TestWorkflowFakeThreeRolesReopenAndIdempotency(t *testing.T) {
 	s, path := workflowStore(t)
 	start := workflowEvent(loopcore.Cursor{}, "start", "main")
+	start.Task = "complete the configured workflow"
 	r := workflowTick(t, s, start)
-	if r.Message == nil || r.Message.Recipient != "builder" || r.Cursor.Phase != loopcore.Executing {
+	if r.Message == nil || r.Message.Recipient != "builder" || r.Cursor.Phase != loopcore.Executing || r.Cursor.Task != start.Task {
 		t.Fatal(r)
 	}
 	retry := workflowTick(t, s, start)
@@ -195,6 +196,39 @@ func TestWorkflowFakeThreeRolesReopenAndIdempotency(t *testing.T) {
 	entries, err := s.JournalAfter(t.Context(), "workflow", 0)
 	if err != nil || len(entries) != 9 {
 		t.Fatal(len(entries), err)
+	}
+}
+
+func TestWorkflowCursorRecoversTaskFromLegacyStartReceipt(t *testing.T) {
+	s, _ := workflowStore(t)
+	const task = "legacy task kept in the start event"
+	start := workflowEvent(loopcore.Cursor{}, "start", "main")
+	start.Task = task
+	r := workflowTick(t, s, start)
+	e := workflowEvent(r.Cursor, "handoff", "builder")
+	e.Handoff = &loopcore.Handoff{Summary: "draft", Evidence: []string{"draft.md"}, Next: "review"}
+	r = workflowTick(t, s, e)
+
+	var body string
+	if err := s.db.QueryRow(`SELECT details FROM journal WHERE run_id = ? AND event = ? ORDER BY seq DESC LIMIT 1`, "workflow", workflowAdvanced).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	var receipt workflowReceipt
+	if err := json.Unmarshal([]byte(body), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	receipt.Result.Cursor.Task = "" // model a pre-fix cursor while keeping the historical start event
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendJournal(t.Context(), JournalEntry{RunID: "workflow", Event: workflowAdvanced, Details: string(encoded)}); err != nil {
+		t.Fatal(err)
+	}
+
+	cursor, err := s.WorkflowCursor(t.Context(), "workflow")
+	if err != nil || cursor.Task != task {
+		t.Fatalf("legacy task was not recovered: cursor=%+v err=%v", cursor, err)
 	}
 }
 
@@ -455,7 +489,7 @@ func TestWorkflowReviewBlockedResumeAndNextTaskFence(t *testing.T) {
 	e = workflowEvent(r.Cursor, "resume", "main")
 	e.Reason = "environment restored"
 	r = workflowTick(t, s, e)
-	if r.Cursor.Attempt != 2 || r.Cursor.Phase != loopcore.Executing || r.Cursor.Handoff != nil || r.Message.Recipient != "builder" {
+	if r.Cursor.Attempt != 2 || r.Cursor.Phase != loopcore.Executing || r.Cursor.Handoff == nil || r.Cursor.Handoff.Summary != "saved" || r.Message.Recipient != "builder" {
 		t.Fatal(r)
 	}
 	for _, p := range []struct {
@@ -473,7 +507,7 @@ func TestWorkflowReviewBlockedResumeAndNextTaskFence(t *testing.T) {
 	e = workflowEvent(completed, "start", "main")
 	e.Task = "next task"
 	r = workflowTick(t, s, e)
-	if r.Cursor.Revision != completed.Revision+1 || r.Cursor.Phase != loopcore.Executing || r.Message == nil || r.Message.Recipient != "builder" {
+	if r.Cursor.Revision != completed.Revision+1 || r.Cursor.Phase != loopcore.Executing || r.Cursor.Task != "next task" || r.Message == nil || r.Message.Recipient != "builder" {
 		t.Fatal("completed workflow did not accept next task", r)
 	}
 	before, _ := s.JournalAfter(t.Context(), "workflow", 0)

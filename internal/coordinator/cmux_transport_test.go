@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,7 +9,26 @@ import (
 
 	"agentflow/internal/config"
 	"agentflow/internal/ipc"
+	"agentflow/internal/runtime"
 )
+
+func TestCMUXTransportRejectsSnapshotWhoseWorkflowWasRemoved(t *testing.T) {
+	dir, binary, _ := cmuxWorkflowFixture(t, "../../examples/team.yaml")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE runs SET config_snapshot=json_remove(config_snapshot,'$.workflow')`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := OpenCMUXTransport(t.Context(), dir, "run", binary); err == nil || c != nil {
+		t.Fatal("corrupted workflow snapshot entered legacy cmux mode", c, err)
+	}
+}
 
 func TestOpenCodeWorkflowAllowsLeadToApproveWorkerSteps(t *testing.T) {
 	loaded, err := config.Load(filepath.Join("..", "..", "examples", "approval.yaml"))
@@ -25,14 +45,31 @@ func TestOpenCodeWorkflowAllowsLeadToApproveWorkerSteps(t *testing.T) {
 			resolved.Agents[id] = agent
 		}
 	}
-	if !workflowUsesOnlyOpenCodeWorkers(resolved) {
+	recipients, err := runtime.NativeWorkflowRecipients(resolved)
+	if err != nil || len(recipients["opencode"]) == 0 {
 		t.Fatal("OpenCode workers with the Codex lead as approver should use the OpenCode TUI adapter")
 	}
-	step := resolved.Workflow.Steps[0]
-	step.Execute.Agent = resolved.Lead
-	resolved.Workflow.Steps[0] = step
-	if workflowUsesOnlyOpenCodeWorkers(resolved) {
-		t.Fatal("lead execution must not be routed through the OpenCode worker adapter")
+}
+
+func TestLeadRoutedOpenCodeWorkerPoolUsesTUIAdapter(t *testing.T) {
+	loaded, err := config.Load(filepath.Join("..", "..", "examples", "lead-routed.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := config.Resolve(loaded, config.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipients, err := runtime.NativeWorkflowRecipients(resolved)
+	if err != nil || len(recipients["opencode"]) != 2 {
+		t.Fatal("lead-routed OpenCode worker pool should use the registered TUI adapter")
+	}
+	worker := resolved.Agents["builder"]
+	worker.Tool = "codex"
+	resolved.Agents["builder"] = worker
+	recipients, err = runtime.NativeWorkflowRecipients(resolved)
+	if err != nil || len(recipients["codex"]) != 1 || len(recipients["opencode"]) != 1 {
+		t.Fatal("mixed lead-routed workers should use provider-native adapters", recipients, err)
 	}
 }
 

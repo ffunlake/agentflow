@@ -45,8 +45,8 @@ func TestPureWorkflowTransitions(t *testing.T) {
 			t.Fatalf("accepted invalid event: %+v %v", invalid, err)
 		}
 	}
-	c, _, err = Advance(w, "main", r, Event{ID: "changes", Revision: r.Revision, Kind: "changes", Actor: "reviewer", MessageID: r.DispatchID, Reason: "fix"})
-	if err != nil || c.Attempt != 2 || c.Phase != Executing || c.Handoff != nil {
+	c, intent, err = Advance(w, "main", r, Event{ID: "changes", Revision: r.Revision, Kind: "changes", Actor: "reviewer", MessageID: r.DispatchID, Reason: "fix"})
+	if err != nil || c.Attempt != 2 || c.Phase != Executing || c.Handoff == nil || c.Handoff.Summary != "implemented" || intent == nil || intent.Handoff == nil || intent.Reason != "fix" {
 		t.Fatalf("changes: %+v %v", c, err)
 	}
 	c.DispatchID = "build-2"
@@ -72,26 +72,138 @@ func TestPauseResumeConsumesBudgetAndCannotCompleteWithoutReview(t *testing.T) {
 	}
 }
 
-func TestInitialTaskOverridesConfiguredInstruction(t *testing.T) {
+func TestLeadRoutedReturnsEveryWorkerResultToLead(t *testing.T) {
+	w := &config.Workflow{Type: config.WorkflowLeadRouted, Workers: []string{"builder", "tester"}}
+	c, intent, err := Advance(w, "main", Cursor{}, Event{ID: "start", Actor: "main", Kind: "start", Task: "Implement and verify feature"})
+	if err != nil || c.Phase != Reviewing || intent == nil || intent.Recipient != "main" || intent.Purpose != "coordinate" ||
+		!strings.Contains(intent.Instruction, "Available workers: builder, tester") || c.Task != "Implement and verify feature" {
+		t.Fatalf("start did not request lead routing: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "route-1"
+	c, intent, err = Advance(w, "main", c, Event{ID: "assign-builder", Revision: c.Revision, Actor: "main", MessageID: c.DispatchID,
+		Kind: "dispatch", Recipient: "builder", Instruction: "Implement the feature"})
+	if err != nil || c.Phase != Executing || c.Step != "builder" || intent == nil || intent.Recipient != "builder" || intent.Purpose != "work" ||
+		!strings.Contains(intent.Instruction, "Original task:\nImplement and verify feature") || !strings.Contains(intent.Instruction, "Implement the feature") {
+		t.Fatalf("lead assignment did not dispatch scoped work: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "builder-1"
+	c, intent, err = Advance(w, "main", c, Event{ID: "builder-result", Revision: c.Revision, Actor: "builder", MessageID: c.DispatchID, Kind: "handoff",
+		Handoff: &Handoff{Summary: "feature implemented", Evidence: []string{"feature.go"}, Next: "run tests"}})
+	if err != nil || c.Phase != Reviewing || c.Step != "coordinate" || c.LastAgent != "builder" || c.Handoff == nil ||
+		intent == nil || intent.Recipient != "main" || intent.Purpose != "coordinate" || !strings.Contains(intent.Instruction, "Last report from builder") {
+		t.Fatalf("worker result did not return to lead: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "route-2"
+	c, intent, err = Advance(w, "main", c, Event{ID: "assign-tester", Revision: c.Revision, Actor: "main", MessageID: c.DispatchID,
+		Kind: "dispatch", Recipient: "tester", Instruction: "Run focused tests and report failures"})
+	if err != nil || c.Step != "tester" || intent == nil || intent.Recipient != "tester" || intent.Handoff == nil || intent.Handoff.Summary != "feature implemented" {
+		t.Fatalf("lead could not route to a different worker with prior context: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "tester-1"
+	c, intent, err = Advance(w, "main", c, Event{ID: "tester-result", Revision: c.Revision, Actor: "tester", MessageID: c.DispatchID, Kind: "handoff",
+		Handoff: &Handoff{Summary: "tests passed", Evidence: []string{"test.log"}, Next: "done"}})
+	if err != nil || intent == nil || intent.Recipient != "main" {
+		t.Fatalf("second worker result did not return to lead: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "route-3"
+	c, intent, err = Advance(w, "main", c, Event{ID: "complete", Revision: c.Revision, Actor: "main", MessageID: c.DispatchID, Kind: "complete"})
+	if err != nil || c.Phase != Completed || intent != nil || c.Handoff == nil || c.Handoff.Summary != "tests passed" {
+		t.Fatalf("lead could not finish with latest evidence: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c, intent, err = Advance(w, "main", c, Event{ID: "next-task", Revision: c.Revision, Actor: "main", Kind: "start", Task: "A separate task"})
+	if err != nil || c.Phase != Reviewing || c.Task != "A separate task" || c.Handoff != nil || c.LastAgent != "" || intent == nil || intent.Recipient != "main" {
+		t.Fatalf("new lead-routed task inherited prior result: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "route-4"
+	if _, _, err := Advance(w, "main", c, Event{ID: "invalid-target", Revision: c.Revision, Actor: "main", MessageID: c.DispatchID, Kind: "dispatch", Recipient: "unknown", Instruction: "work"}); !errors.Is(err, ErrTransition) {
+		t.Fatalf("lead routed work to an unconfigured worker: %v", err)
+	}
+}
+
+func TestLeadRoutedFailureAndResumeReturnToLead(t *testing.T) {
+	w := &config.Workflow{Type: config.WorkflowLeadRouted, Workers: []string{"builder"}}
+	c, intent, err := Advance(w, "main", Cursor{}, Event{ID: "start", Actor: "main", Kind: "start", Task: "Fix the issue"})
+	if err != nil || intent == nil || intent.Recipient != "main" {
+		t.Fatal(c, intent, err)
+	}
+	c.DispatchID = "route-1"
+	c, intent, err = Advance(w, "main", c, Event{ID: "assign", Revision: c.Revision, Actor: "main", MessageID: c.DispatchID,
+		Kind: "dispatch", Recipient: "builder", Instruction: "Investigate and fix"})
+	if err != nil || intent == nil || intent.Recipient != "builder" {
+		t.Fatal(c, intent, err)
+	}
+	c.DispatchID = "worker-1"
+	c, intent, err = Advance(w, "main", c, Event{ID: "retry", Revision: c.Revision, Actor: "builder", MessageID: c.DispatchID, Kind: "retry", Reason: "tool command failed"})
+	if err != nil || c.Phase != Reviewing || c.Feedback != "tool command failed" || intent == nil || intent.Recipient != "main" || !strings.Contains(intent.Instruction, c.Feedback) {
+		t.Fatal(c, intent, err)
+	}
+	c.DispatchID = "route-2"
+	c, intent, err = Advance(w, "main", c, Event{ID: "pause", Revision: c.Revision, Actor: "main", MessageID: c.DispatchID, Kind: "blocked", Reason: "wait for access"})
+	if err != nil || c.Phase != Paused || intent != nil {
+		t.Fatal(c, intent, err)
+	}
+	c, intent, err = Advance(w, "main", c, Event{ID: "resume", Revision: c.Revision, Actor: "main", Kind: "resume", Reason: "access is ready"})
+	if err != nil || c.Phase != Reviewing || intent == nil || intent.Recipient != "main" || !strings.Contains(intent.Instruction, "Resume decision:\naccess is ready") {
+		t.Fatal(c, intent, err)
+	}
+}
+
+func TestInitialTaskAndStepInstructionAreBothDispatched(t *testing.T) {
 	w := testWorkflow()
-	_, intent, err := Advance(w, "main", Cursor{}, Event{ID: "start", Kind: "start", Actor: "main", Task: "梳理当前项目用途"})
+	const task = "梳理当前项目用途"
+	c, intent, err := Advance(w, "main", Cursor{}, Event{ID: "start", Kind: "start", Actor: "main", Task: task})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if intent == nil || intent.Instruction != "梳理当前项目用途" {
+	if c.Task != task || intent == nil || !strings.Contains(intent.Instruction, task) || !strings.Contains(intent.Instruction, "Step instruction:\nbuild") {
 		t.Fatalf("initial task was not dispatched: %+v", intent)
 	}
 }
 
 func TestCompletedWorkflowStartsNextTaskWithoutResettingRevision(t *testing.T) {
 	w := testWorkflow()
-	current := Cursor{Revision: 8, Step: w.Completion, Attempt: 1, Phase: Completed}
+	current := Cursor{Revision: 8, Step: w.Completion, Attempt: 1, Phase: Completed, Task: "previous task", Handoff: &Handoff{Summary: "old result", Evidence: []string{"old.md"}, Next: "done"}}
 	next, intent, err := Advance(w, "main", current, Event{ID: "next-task", Revision: 8, Kind: "start", Actor: "main", Task: "第二个任务"})
-	if err != nil || next.Revision != 9 || next.Step != w.Entry || next.Attempt != 1 || next.Phase != Executing || intent == nil || intent.Instruction != "第二个任务" {
+	if err != nil || next.Revision != 9 || next.Step != w.Entry || next.Attempt != 1 || next.Phase != Executing || next.Task != "第二个任务" || next.Handoff != nil || intent == nil || !strings.Contains(intent.Instruction, "第二个任务") || strings.Contains(intent.Instruction, "previous task") {
 		t.Fatalf("next task: cursor=%+v intent=%+v err=%v", next, intent, err)
 	}
 	if _, _, err := Advance(w, "main", Cursor{Revision: 8, Step: w.Entry, Attempt: 1, Phase: Executing}, Event{ID: "replace-active", Revision: 8, Kind: "start", Actor: "main"}); !errors.Is(err, ErrTransition) {
 		t.Fatalf("active workflow was replaced: %v", err)
+	}
+}
+
+func TestBuildReviewPreservesTaskAndHandoffAcrossReworkAndResume(t *testing.T) {
+	w := testWorkflow()
+	w.Steps[0].MaxAttempts = 5
+	const task = "仅分析 StarRocks 建仓，不涉及开发"
+	c, intent, err := Advance(w, "main", Cursor{}, Event{ID: "start-context", Kind: "start", Actor: "main", Task: task})
+	if err != nil || c.Task != task || intent == nil || !strings.Contains(intent.Instruction, task) || !strings.Contains(intent.Instruction, "Step instruction:\nbuild") {
+		t.Fatalf("start lost task or step instruction: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "build-1"
+	handoff := &Handoff{Summary: "方案已保存", Evidence: []string{"plan.md"}, Next: "review"}
+	c, intent, err = Advance(w, "main", c, Event{ID: "handoff-context", Revision: c.Revision, Kind: "handoff", Actor: "builder", MessageID: c.DispatchID, Handoff: handoff})
+	if err != nil || intent == nil || intent.Recipient != "reviewer" || !strings.Contains(intent.Instruction, task) || intent.Handoff == nil || intent.Handoff.Evidence[0] != "plan.md" {
+		t.Fatalf("review lost task or handoff: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "review-1"
+	c, intent, err = Advance(w, "main", c, Event{ID: "changes-context", Revision: c.Revision, Kind: "changes", Actor: "reviewer", MessageID: c.DispatchID, Reason: "验收不完整，详见 review.md"})
+	if err != nil || intent == nil || c.Task != task || c.Handoff == nil || intent.Handoff == nil || intent.Handoff.Evidence[0] != "plan.md" || intent.Reason != "验收不完整，详见 review.md" || !strings.Contains(intent.Instruction, task) {
+		t.Fatalf("changes lost revision context: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "build-2"
+	c, intent, err = Advance(w, "main", c, Event{ID: "retry-context", Revision: c.Revision, Kind: "retry", Actor: "builder", MessageID: c.DispatchID, Reason: "恢复中断的修改"})
+	if err != nil || intent == nil || c.Task != task || intent.Handoff == nil || intent.Handoff.Evidence[0] != "plan.md" || intent.Reason != "恢复中断的修改" {
+		t.Fatalf("retry lost revision context: cursor=%+v intent=%+v err=%v", c, intent, err)
+	}
+	c.DispatchID = "build-3"
+	c, _, err = Advance(w, "main", c, Event{ID: "blocked-context", Revision: c.Revision, Kind: "blocked", Actor: "builder", MessageID: c.DispatchID, Reason: "需要环境恢复"})
+	if err != nil || c.Phase != Paused || c.Handoff == nil {
+		t.Fatalf("blocked state lost handoff: cursor=%+v err=%v", c, err)
+	}
+	c, intent, err = Advance(w, "main", c, Event{ID: "resume-context", Revision: c.Revision, Kind: "resume", Actor: "main", Reason: "环境已恢复"})
+	if err != nil || intent == nil || c.Attempt != 4 || c.Task != task || c.Handoff == nil || intent.Handoff == nil || intent.Handoff.Evidence[0] != "plan.md" || intent.Reason != "环境已恢复" {
+		t.Fatalf("resume lost revision context: cursor=%+v intent=%+v err=%v", c, intent, err)
 	}
 }
 

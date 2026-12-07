@@ -91,6 +91,16 @@ func pipelineWorkflowFixture(t *testing.T, roles []string) string {
 	return workflowFixtureFromConfig(t, source)
 }
 
+func leadRoutedWorkflowFixture(t *testing.T) string {
+	t.Helper()
+	source, err := config.Load(filepath.Join("..", "..", "examples", "workflow.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Workflow = &config.Workflow{Type: config.WorkflowLeadRouted, Workers: []string{"builder", "reviewer"}}
+	return workflowFixtureFromConfig(t, source)
+}
+
 func stringPointer(value string) *string { return &value }
 
 func workflowRequest(c loopcore.Cursor, actor, kind string) ipc.Request {
@@ -259,6 +269,72 @@ func TestWorkflowIPCInvalidEventsAndStrictNestedParams(t *testing.T) {
 	}
 }
 
+func TestLeadRoutedWorkflowIPCCommitsCentralDecisions(t *testing.T) {
+	dir := leadRoutedWorkflowFixture(t)
+	stop := serve(t, dir)
+	start := workflowRequest(loopcore.Cursor{}, "main", "start")
+	start = changeWorkflowRequest(t, start, func(p *Params) { p.Workflow.Task = "Implement then validate a change" })
+	r := workflowTickIPC(t, dir, start)
+	if r.Workflow.Cursor.Phase != loopcore.Reviewing || r.Workflow.Message == nil || r.Workflow.Message.Recipient != "main" {
+		t.Fatalf("start did not return to lead for first assignment: %+v", r)
+	}
+	decision := workflowRequest(r.Workflow.Cursor, "main", "dispatch")
+	decision = changeWorkflowRequest(t, decision, func(p *Params) {
+		p.Workflow.Recipient, p.Workflow.Instruction = "builder", "Implement the requested change"
+	})
+	r = workflowTickIPC(t, dir, decision)
+	if r.Workflow.Cursor.Step != "builder" || r.Workflow.Message == nil || r.Workflow.Message.Recipient != "builder" || r.Workflow.Cursor.Task != "Implement then validate a change" {
+		t.Fatalf("lead assignment did not commit: %+v", r)
+	}
+	worker := workflowRequest(r.Workflow.Cursor, "builder", "handoff")
+	r = workflowTickIPC(t, dir, worker)
+	if r.Workflow.Cursor.Phase != loopcore.Reviewing || r.Workflow.Cursor.LastAgent != "builder" || r.Workflow.Message == nil || r.Workflow.Message.Recipient != "main" {
+		t.Fatalf("builder result did not return to main: %+v", r)
+	}
+	stop()
+	db, err := store.OpenExisting(filepath.Join(dir, "state.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := db.WorkflowCursor(t.Context(), "run")
+	_ = db.Close()
+	if err != nil || persisted.Task != "Implement then validate a change" || persisted.LastAgent != "builder" ||
+		persisted.Handoff == nil || persisted.Handoff.Summary != "work saved" || persisted.Instruction != "Implement the requested change" {
+		t.Fatalf("lead-routed context did not survive coordinator restart: cursor=%+v err=%v", persisted, err)
+	}
+	stop = serve(t, dir)
+	decision = workflowRequest(r.Workflow.Cursor, "main", "dispatch")
+	decision = changeWorkflowRequest(t, decision, func(p *Params) {
+		p.Workflow.Recipient, p.Workflow.Instruction = "reviewer", "Run the focused validation and report evidence"
+	})
+	r = workflowTickIPC(t, dir, decision)
+	if r.Workflow.Cursor.Step != "reviewer" || r.Workflow.Message == nil || r.Workflow.Message.Recipient != "reviewer" ||
+		r.Workflow.Cursor.Handoff == nil || r.Workflow.Cursor.Handoff.Summary != "work saved" {
+		t.Fatalf("main could not dynamically choose the next worker: %+v", r)
+	}
+	worker = workflowRequest(r.Workflow.Cursor, "reviewer", "blocked")
+	worker = changeWorkflowRequest(t, worker, func(p *Params) {
+		p.Status = "BLOCKED_CONFIRM"
+		p.Workflow.Reason = "test environment is unavailable"
+	})
+	r = workflowTickIPC(t, dir, worker)
+	if r.Workflow.Cursor.Phase != loopcore.Reviewing || r.Workflow.Cursor.Feedback != "test environment is unavailable" || r.Workflow.Message == nil || r.Workflow.Message.Recipient != "main" {
+		t.Fatalf("blocked worker result did not go to main: %+v", r)
+	}
+	decision = workflowRequest(r.Workflow.Cursor, "main", "complete")
+	r = workflowTickIPC(t, dir, decision)
+	if r.Workflow.Cursor.Phase != loopcore.Completed || r.Workflow.Cursor.Task != "Implement then validate a change" ||
+		r.Workflow.Cursor.Handoff == nil || r.Workflow.Cursor.Handoff.Summary != "work saved" || r.Workflow.Message != nil {
+		t.Fatalf("lead completion lost the task or prior evidence: %+v", r)
+	}
+	start = workflowRequest(r.Workflow.Cursor, "main", "start")
+	start = changeWorkflowRequest(t, start, func(p *Params) { p.Workflow.Task = "Separate follow-up task" })
+	r = workflowTickIPC(t, dir, start)
+	if r.Workflow.Cursor.Task != "Separate follow-up task" || r.Workflow.Cursor.Handoff != nil || r.Workflow.Cursor.LastAgent != "" || r.Workflow.Message == nil || r.Workflow.Message.Recipient != "main" {
+		t.Fatalf("new task inherited the prior central workflow baseline: %+v", r)
+	}
+}
+
 func TestWorkflowIPCSharedNamespaceStopAndExactReplyReplay(t *testing.T) {
 	dir := workflowFixture(t)
 	stop := serve(t, dir)
@@ -337,7 +413,7 @@ func TestWorkflowIPCReviewBlockedResumeAndFiniteRetry(t *testing.T) {
 		t.Fatal("non-lead resumed", bad)
 	}
 	r = workflowTickIPC(t, dir, resume)
-	if r.Workflow.Cursor.Phase != loopcore.Executing || r.Workflow.Cursor.Attempt != 2 || r.Workflow.Message.Recipient != "builder" || r.Workflow.Cursor.Handoff != nil {
+	if r.Workflow.Cursor.Phase != loopcore.Executing || r.Workflow.Cursor.Attempt != 2 || r.Workflow.Message.Recipient != "builder" || r.Workflow.Cursor.Handoff == nil || r.Workflow.Cursor.Handoff.Summary != "work saved" {
 		t.Fatal(r)
 	}
 	for range 2 {

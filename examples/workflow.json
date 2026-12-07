@@ -4,7 +4,7 @@
   "terminal": "cmux",
   "lead": "main",
   "context_dir": "../.agentflow/context",
-  "defaults": {"cwd": ".."},
+  "defaults": {"tool": "opencode", "cwd": "..", "permissions": "full", "session": "fresh"},
   "agents": {
     "main": {"role": "Coordinator", "prompt": "Maintain scope and review the final evidence."},
     "builder": {"role": "Developer", "prompt": "Implement the assigned change and publish verification evidence."},

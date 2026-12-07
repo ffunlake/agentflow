@@ -10,6 +10,9 @@ const help = `AgentFlow — team configuration and capability probes
 
 Usage:
   agentflow [--help | --version]
+  agentflow init [--project <dir>] [--yes] [--terminal cmux|orca] [--main opencode] [--worker codex] [--reviewer codex]
+  agentflow start --change <name> [--project <dir>] [--task <text>] [--dry-run] [--json]
+  agentflow workflow explain [--project <dir>] [--json]
   agentflow probe --tool <all|opencode|codex|claude|cmux> --evidence-dir <new-dir>
   agentflow validate -f <config> [--tool <opencode|codex|claude>]
   agentflow plan -f <config> [--tool <opencode|codex|claude>] [--json]
@@ -28,6 +31,7 @@ Usage:
   agentflow assign|send <recipient> --run <id> --agent <id> --generation <n> --request-id <id> --body-file <file> [--json]
   agentflow inbox --run <id> --agent <id> --generation <n> [--pending] [--after <seq>] [--json]
   agentflow coordinator --run <id> --cmux-transport [--cmux-binary <path>] [--json]
+  agentflow coordinator --run <id> --orca-transport [--orca-binary <path>] [--json]
   agentflow cmux-send <recipient> --run <id> --agent <id> --generation <n> --request-id <id> --body-file <file> [--json]
   agentflow cmux-inbox --run <id> --agent <id> --generation <n> [--json]
   agentflow ack <message-id> --run <id> --agent <id> --generation <n> --request-id <id> [--json]
@@ -46,7 +50,8 @@ it does not launch tools or verify runtime communication. Use <command> --help.
 Up --dry-run outputs a startup plan only. Default real up launches a new cmux
 workspace/layout with interactive tools (LAUNCHED, runtime communication UNVERIFIED).
 Surface registration is persisted; native READY and automatic TUI workflow remain UNVERIFIED.
-Explicit cmux transport connects workflow start/resume/drain to agent message/inbox.
+Visible workflows use provider-native messaging; cmux manages panes and visible bindings.
+terminal: orca creates role panes in an existing local Orca workspace; workflow workers require OpenCode.
 Use coordinator --cmux-transport for IPC, or workflow --cmux-transport for one foreground command.
 Status reads persisted state. Attach queries coordinates (UNVERIFIED).
 Stop records an intent only; process/workspace shutdown is not executed.
@@ -60,6 +65,18 @@ Rebuild/bootstrap generates/reads file continuation packages only; native sessio
 // Run returns 0 on success, 1 on validation/diagnostic/output failure, and 2 on invalid usage.
 // Successful output goes to stdout; diagnostics use a stable stderr prefix.
 func Run(args []string, stdout, stderr io.Writer, version string) int {
+	if len(args) > 0 && args[0] == "_claude-hook" {
+		return runClaudeHook(args[1:], stderr)
+	}
+	if len(args) > 0 && args[0] == "init" {
+		return runInit(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "start" {
+		return runStart(args[1:], stdout, stderr)
+	}
+	if len(args) > 1 && args[0] == "workflow" && args[1] == "explain" {
+		return runProjectExplain(args[2:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "workflow" {
 		return runWorkflow(args[1:], stdout, stderr)
 	}
@@ -83,6 +100,9 @@ func Run(args []string, stdout, stderr io.Writer, version string) int {
 	}
 	if len(args) > 0 && args[0] == "_tui-seat" {
 		return runTUISeat(args[1:], stderr)
+	}
+	if len(args) > 0 && args[0] == "_orca-seat" {
+		return runOrcaSeat(args[1:], stderr)
 	}
 	if len(args) > 0 && (args[0] == "status" || args[0] == "attach" || args[0] == "stop") {
 		return runControl(args[0], args[1:], stdout, stderr)

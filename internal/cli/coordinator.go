@@ -50,6 +50,8 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 	headlessClaude := flags.Bool("headless-claude", false, "explicitly install Claude Code adapters for an existing headless run; does not drain")
 	cmuxTransport := flags.Bool("cmux-transport", false, "enable explicit cmux messages and foreground workflow start/resume/drain")
 	cmuxBinary := flags.String("cmux-binary", "", "absolute cmux executable (transport only)")
+	orcaTransport := flags.Bool("orca-transport", false, "enable native workflows for an existing Orca run without creating terminals")
+	orcaBinary := flags.String("orca-binary", "", "absolute Orca executable (Orca transport only)")
 	binary := flags.String("native-binary", "", "absolute native executable (headless only)")
 	turnTimeout := flags.Duration("turn-timeout", 85*time.Second, "headless native turn deadline in (0,30m]")
 	flags.Usage = func() {
@@ -67,7 +69,7 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agentflow: error: coordinator requires --run without path separators and no positional arguments")
 		return 2
 	}
-	if conflictingHeadless(*headless, *headlessOpenCode, *headlessClaude) || (*cmuxTransport && (*headless || *headlessOpenCode || *headlessClaude)) || (*cmuxBinary != "" && !*cmuxTransport) {
+	if conflictingHeadless(*headless, *headlessOpenCode, *headlessClaude, *cmuxTransport, *orcaTransport) || (*cmuxBinary != "" && !*cmuxTransport) || (*orcaBinary != "" && !*orcaTransport) {
 		fmt.Fprintln(stderr, "agentflow: error: headless tool flags are mutually exclusive")
 		return 2
 	}
@@ -91,12 +93,25 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 			if err == nil {
 				c, err = open(ctx, runtime.HeadlessOptions{RunID: *runID, RunDir: dir, Binary: *binary, TurnTimeout: *turnTimeout, Tool: tool})
 			}
+		} else if *orcaTransport {
+			if *orcaBinary == "" {
+				*orcaBinary, err = runtime.NativeExecutable("orca")
+			}
+			if err == nil {
+				c, err = coordinator.OpenOrcaTransport(ctx, dir, *runID, *orcaBinary)
+				if err == nil {
+					c.AutomateWorkflows()
+				}
+			}
 		} else if *cmuxTransport {
 			if *cmuxBinary == "" {
 				*cmuxBinary, err = runtime.NativeExecutable("cmux")
 			}
 			if err == nil {
 				c, err = coordinator.OpenCMUXTransport(ctx, dir, *runID, *cmuxBinary)
+				if err == nil {
+					c.AutomateWorkflows()
+				}
 			}
 		} else {
 			c, err = coordinator.Open(ctx, dir, *runID)
@@ -122,7 +137,7 @@ func runCoordinator(args []string, stdout, stderr io.Writer) int {
 		RunID                string `json:"run_id"`
 		CapabilityStatus     string `json:"capability_status"`
 		RuntimeCommunication string `json:"runtime_communication"`
-	}{"COORDINATOR_READY", *runID, "PARTIAL", "UNVERIFIED"}
+	}{"COORDINATOR_READY", *runID, "PARTIAL", c.RuntimeCommunication()}
 	var code int
 	if *asJSON {
 		code = writeTeamJSON(stdout, stderr, ready)

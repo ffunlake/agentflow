@@ -1,5 +1,6 @@
 # One tool, two logical roles. Layout is retained for configuration compatibility;
-# --headless-codex does not create or operate any terminal panes.
+# --headless-codex does not create or operate any terminal panes. This file is
+# designed for that flag; use native-codex.yaml for the visible mixed-tool demo.
 version: 1
 name: headless-codex-v1
 terminal: cmux

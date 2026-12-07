@@ -88,16 +88,22 @@ func reconcileSessionWithRelocation(ctx context.Context, tx *sql.Tx, actor Messa
 	if err := tx.QueryRowContext(ctx, `SELECT stop_requested FROM runs WHERE run_id = ?`, actor.RunID).Scan(&r.StopRequested); err != nil {
 		return r, err
 	}
-	var resetRequested, resetReady, submitRequested, sent, acked, nativeStarted bool
+	var resetRequested, resetReady, sent, acked bool
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0),
 		COALESCE(MAX(event = 'RESET_REQUESTED'), 0), COALESCE(MAX(event = 'RESET_READY' AND generation = ?), 0),
-		COALESCE(MAX(event = 'SUBMIT_REQUESTED'), 0), COALESCE(MAX(event = 'MESSAGE_SENT' AND generation = ?), 0),
+		COALESCE(MAX(event = 'MESSAGE_SENT' AND generation = ?), 0),
 		COALESCE(MAX(event = 'MESSAGE_ACKED' AND generation = ?), 0),
-		COALESCE(MAX(event IN ('RESET_REQUESTED','RESET_READY','SUBMIT_REQUESTED','MESSAGE_SENT','MESSAGE_ACKED')), 0)
-		FROM journal WHERE message_id = ? AND event IN ('MESSAGE_STORED','SESSION_QUEUED','RESET_REQUESTED','RESET_READY','SUBMIT_REQUESTED','MESSAGE_SENT','MESSAGE_ACKED','SESSION_UNVERIFIED','SESSION_RELOCATED')`,
-		r.Delivery.TargetGeneration, r.Delivery.TargetGeneration, r.Delivery.TargetGeneration, id).Scan(&r.EvidenceSeq, &resetRequested, &resetReady, &submitRequested, &sent, &acked, &nativeStarted); err != nil {
+		COALESCE(MAX(event IN ('RESET_REQUESTED','RESET_READY','SUBMIT_REQUESTED','SUBMIT_NOT_ATTEMPTED','MESSAGE_SENT','MESSAGE_ACKED')), 0)
+		FROM journal WHERE message_id = ? AND event IN ('MESSAGE_STORED','SESSION_QUEUED','RESET_REQUESTED','RESET_READY','SUBMIT_REQUESTED','SUBMIT_NOT_ATTEMPTED','MESSAGE_SENT','MESSAGE_ACKED','SESSION_UNVERIFIED','SESSION_RELOCATED')`,
+		r.Delivery.TargetGeneration, r.Delivery.TargetGeneration, r.Delivery.TargetGeneration, id).Scan(&r.EvidenceSeq, &resetRequested, &resetReady, &sent, &acked, new(bool)); err != nil {
 		return r, err
 	}
+	var lastSubmitEvent string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event FROM journal WHERE message_id=? AND event IN ('SUBMIT_REQUESTED','SUBMIT_NOT_ATTEMPTED','MESSAGE_SENT','MESSAGE_ACKED') ORDER BY seq DESC LIMIT 1),'')`, id).Scan(&lastSubmitEvent); err != nil {
+		return r, err
+	}
+	submitRequested := lastSubmitEvent == "SUBMIT_REQUESTED"
+	nativeStarted := resetRequested || resetReady || submitRequested || sent || acked
 	untouched := r.Delivery.ResetPhase == "NONE" && r.Delivery.Attempt == 0 && !nativeStarted
 	if relocate && m.Kind == "assign" && w.Record.Session != "" && r.Delivery.TargetGeneration != r.Generation && r.Delivery.Phase == "QUEUED" && untouched && !r.StopRequested {
 		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET target_generation = ?, updated_at = ? WHERE message_id = ?`, r.Generation, timestamp(time.Time{}), id); err != nil {

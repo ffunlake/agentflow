@@ -18,6 +18,7 @@ import (
 	"agentflow/internal/loopcore"
 	"agentflow/internal/runtime"
 	"agentflow/internal/store"
+	"agentflow/internal/testutil"
 )
 
 const workflowWorkspace = "10000000-0000-0000-0000-000000000071"
@@ -50,6 +51,19 @@ func cmuxWorkflowFixture(t *testing.T, sourcePath ...string) (string, string, st
 	source, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if path != "../../examples/team.yaml" {
+		// Inbox tests explicitly exercise the generic transport, not native TUIs.
+		tool, session := "codex", "persistent"
+		for id, role := range source.Agents {
+			role.Tool, role.Session = &tool, &session
+			source.Agents[id] = role
+		}
+	} else if len(sourcePath) > 1 && sourcePath[1] == "fresh" {
+		role := source.Agents["reviewer"]
+		fresh := "fresh"
+		role.Session = &fresh
+		source.Agents["reviewer"] = role
 	}
 	frozen, err := config.Resolve(source, config.ResolveOptions{})
 	if err != nil {
@@ -203,16 +217,24 @@ func cmuxCalls(t *testing.T, dir string, command string) int {
 
 func TestCMUXWorkflowUsesRegisteredOpenCodeTUIs(t *testing.T) {
 	dir, binary, _ := cmuxWorkflowFixture(t, "../../examples/team.yaml")
+	cwd, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
 	opencode := filepath.Join(t.TempDir(), "opencode")
 	if out, err := exec.Command("go", "build", "-o", opencode, "../runtime/testdata/opencode-tui").CombinedOutput(); err != nil {
 		t.Fatalf("build OpenCode fixture: %v: %s", err, out)
 	}
-	t.Setenv("CMUX_FAKE_CWD", "/Users/funlake/Projects/okra-wiki")
+	t.Setenv("CMUX_FAKE_CWD", cwd)
 	t.Setenv("CMUX_FAKE_OPENCODE", opencode)
 	t.Setenv("CMUX_FAKE_WORKSPACE_REF", "workspace:71")
 	t.Setenv("CMUX_FAKE_SURFACE_REF_BY_ID", "1")
 	t.Setenv("CMUX_FAKE_PROMPT", filepath.Join(dir, "native-prompt"))
 	t.Setenv("CMUX_FAKE_ENTER", filepath.Join(dir, "native-enter"))
+	t.Setenv("CMUX_FAKE_API_DIR", dir)
+	for _, id := range []string{"builder", "reviewer"} {
+		testutil.StartOpenCode(t, dir, id, cwd, workflowSurface(id), false)
+	}
 	serveCMUXWorkflow(t, dir, binary)
 	r := cmuxWorkflowResult(t, dir, workflowRequest(loopcore.Cursor{}, "main", "start"))
 	if len(r.Diagnostics) != 0 || r.WorkflowCurrent == nil || r.WorkflowCurrent.Phase != loopcore.Completed || r.WorkflowCurrent.Revision != 3 {
@@ -244,7 +266,97 @@ func TestCMUXWorkflowUsesRegisteredOpenCodeTUIs(t *testing.T) {
 	}
 }
 
+func TestCMUXWorkflowAutomaticFreshReviewAndChangesWithoutDrain(t *testing.T) {
+	dir, binary, _ := cmuxWorkflowFixture(t, "../../examples/team.yaml", "fresh")
+	cwd, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opencode := filepath.Join(t.TempDir(), "opencode")
+	if out, err := exec.Command("go", "build", "-o", opencode, "../runtime/testdata/opencode-tui").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	t.Setenv("CMUX_FAKE_CWD", cwd)
+	t.Setenv("CMUX_FAKE_OPENCODE", opencode)
+	t.Setenv("CMUX_FAKE_WORKSPACE_REF", "workspace:71")
+	t.Setenv("CMUX_FAKE_SURFACE_REF_BY_ID", "1")
+	t.Setenv("CMUX_FAKE_PROMPT", filepath.Join(dir, "native-prompt"))
+	t.Setenv("CMUX_FAKE_ENTER", filepath.Join(dir, "native-enter"))
+	t.Setenv("CMUX_FAKE_CHANGES_ONCE", "1")
+	t.Setenv("CMUX_FAKE_NEW_SESSION_DIR", dir)
+	gate := filepath.Join(dir, "result-ready")
+	t.Setenv("CMUX_FAKE_RESULT_GATE", gate)
+	t.Setenv("CMUX_FAKE_API_DIR", dir)
+	for _, id := range []string{"builder", "reviewer"} {
+		f := testutil.StartOpenCode(t, dir, id, cwd, workflowSurface(id), true)
+		f.Gate = gate
+	}
+	c, err := OpenCMUXTransport(t.Context(), dir, "run", binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.AutomateWorkflows()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- c.Serve(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	r := cmuxWorkflowResult(t, dir, workflowRequest(loopcore.Cursor{}, "main", "start"))
+	if r.Status == "FAILED" || r.WorkflowCurrent == nil || r.WorkflowCurrent.Revision != 1 {
+		t.Fatal(r)
+	}
+	// The start connection is now gone. Only read-only status calls follow.
+	deadline := time.After(10 * time.Second)
+	for {
+		r = cmuxWorkflowResult(t, dir, request("main", "workflow", "status", Params{Workflow: &WorkflowParams{Kind: "status"}}))
+		if r.Dispatch != nil && r.Dispatch.Delivery.Phase == "SENT" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("coordinator did not submit without drain")
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	if err := os.WriteFile(gate, []byte("ready"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		r = cmuxWorkflowResult(t, dir, request("main", "workflow", "status", Params{Workflow: &WorkflowParams{Kind: "status"}}))
+		if len(r.Diagnostics) != 0 {
+			current, statusErr := c.workflow.Status(t.Context(), ipc.Actor{RunID: "run", AgentID: "main", Generation: 1})
+			t.Fatalf("automatic dispatch failed: result=%+v dispatch=%+v current=%+v dispatch_error=%v status_error=%v",
+				r, r.Dispatch, current.Current, current.DispatchError, statusErr)
+		}
+		if r.WorkflowCurrent.Phase == loopcore.Completed {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("automatic fresh review stalled: %+v", r)
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	if r.WorkflowCurrent.Revision != 5 {
+		t.Fatalf("expected handoff/changes/handoff/approve, got %+v", r.WorkflowCurrent)
+	}
+	db, err := store.OpenExisting(filepath.Join(dir, "state.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	seat, err := db.GetSeat(t.Context(), "run", "reviewer", 3)
+	if err != nil || seat.Status != "READY" {
+		t.Fatalf("reviewer did not get a fresh session for each review: %+v %v", seat, err)
+	}
+}
+
 func TestCMUXWorkflowThreeRolesTwoStepsIPC(t *testing.T) {
+	t.Skip("legacy cmux workflow messaging was removed; provider-native integration is covered separately")
 	dir, binary, inbox := cmuxWorkflowFixture(t)
 	stop := serveCMUXWorkflow(t, dir, binary)
 	start := workflowRequest(loopcore.Cursor{}, "main", "start")
@@ -340,6 +452,7 @@ func TestCMUXWorkflowThreeRolesTwoStepsIPC(t *testing.T) {
 }
 
 func TestCMUXWorkflowStructuredTerminalRepliesIPC(t *testing.T) {
+	t.Skip("legacy cmux workflow messaging was removed; provider-native integration is covered separately")
 	for _, kind := range []string{"handoff", "approve", "changes", "retry", "blocked"} {
 		t.Run(kind, func(t *testing.T) {
 			dir, binary, inbox := cmuxWorkflowFixture(t)
@@ -391,6 +504,7 @@ func TestCMUXWorkflowStructuredTerminalRepliesIPC(t *testing.T) {
 }
 
 func TestCMUXWorkflowInboxGatesIPC(t *testing.T) {
+	t.Skip("legacy cmux workflow messaging was removed; explicit cmux inbox remains covered by transport tests")
 	dir, binary, inbox := cmuxWorkflowFixture(t)
 	serveCMUXWorkflow(t, dir, binary)
 	r := cmuxWorkflowResult(t, dir, workflowRequest(loopcore.Cursor{}, "main", "start"))
@@ -465,6 +579,7 @@ func TestCMUXWorkflowInboxGatesIPC(t *testing.T) {
 }
 
 func TestCMUXWorkflowUnknownSendAndStopNeverReplay(t *testing.T) {
+	t.Skip("legacy cmux workflow messaging was removed; native no-replay is covered by provider adapter tests")
 	for _, mode := range []string{"message-invalid", "message-fail", "message-wrong-surface", "message-truncated", "pending-intent", "stop"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, binary, inbox := cmuxWorkflowFixture(t)
@@ -509,6 +624,7 @@ func TestCMUXWorkflowUnknownSendAndStopNeverReplay(t *testing.T) {
 }
 
 func TestCMUXWorkflowDrainUntouchedOutbox(t *testing.T) {
+	t.Skip("legacy cmux workflow messaging was removed; native restart behavior is covered by provider adapter tests")
 	dir, binary, _ := cmuxWorkflowFixture(t)
 	// Simulate restart after the atomic event/outbox commit, before send claim.
 	db, _ := store.OpenExisting(filepath.Join(dir, "state.db"), true)
@@ -542,6 +658,7 @@ func TestCMUXWorkflowDrainUntouchedOutbox(t *testing.T) {
 }
 
 func TestCMUXWorkflowConcurrentStartClaimsOnce(t *testing.T) {
+	t.Skip("legacy cmux workflow messaging was removed; native workflow concurrency is covered by runtime tests")
 	dir, binary, _ := cmuxWorkflowFixture(t)
 	serveCMUXWorkflow(t, dir, binary)
 	req := workflowRequest(loopcore.Cursor{}, "main", "start")

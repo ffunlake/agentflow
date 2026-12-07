@@ -2,34 +2,45 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"agentflow/internal/config"
+	"agentflow/internal/ipc"
 	"agentflow/internal/loopcore"
 	"agentflow/internal/store"
 )
 
-// CMUXOpenCode drives launcher-owned OpenCode TUIs through cmux's guarded paste
-// path and reads targeted rows from the native session database. It never creates a pane.
+// CMUXOpenCode uses the visible TUI's own HTTP server. cmux is read only here:
+// its checkpoint confirms that the API session is the one shown in the pane.
 type CMUXOpenCode struct {
 	transport *CMUXTransport
+	view      OpenCodeTerminalView
 	runDir    string
 	config    *config.Resolved
 	seats     map[string]cmuxOpenCodeSeat
 }
 
+// OpenCodeTerminalView verifies the launched terminal and its rendered session.
+// Provider messages and results always use the private session HTTP API.
+type OpenCodeTerminalView interface {
+	VerifySession(context.Context, store.SurfaceRegistration, OpenCodeEndpoint, string) error
+	VerifyVisible(context.Context, store.SurfaceRegistration, OpenCodeEndpoint, string, string) error
+}
+
 type cmuxOpenCodeSeat struct {
 	binding store.SurfaceRegistration
 	session string
-	binary  string
+	api     OpenCodeEndpoint
 }
 
 type cmuxOpenCodeCapture struct {
@@ -39,70 +50,105 @@ type cmuxOpenCodeCapture struct {
 	Assistant string       `json:"assistant_id"`
 	FinalText string       `json:"final_text"`
 	Completed bool         `json:"completed"`
+	Failure   string       `json:"failure,omitempty"`
 }
 
 type openCodeSession struct {
 	ID        string `json:"id"`
 	Directory string `json:"directory"`
+	Title     string `json:"title"`
 }
 
-type openCodeMessage struct {
-	ID        string `json:"id"`
-	ParentID  string `json:"parent_id"`
-	Role      string `json:"role"`
-	Finish    string `json:"finish"`
-	Completed int64  `json:"completed"`
+type openCodeAPIMessage struct {
+	Info struct {
+		ID        string          `json:"id"`
+		SessionID string          `json:"sessionID"`
+		ParentID  string          `json:"parentID"`
+		Role      string          `json:"role"`
+		Finish    string          `json:"finish"`
+		Error     json.RawMessage `json:"error"`
+		Time      struct {
+			Completed int64 `json:"completed"`
+		} `json:"time"`
+	} `json:"info"`
+	Parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"parts"`
 }
 
-func NewCMUXOpenCode(ctx context.Context, transport *CMUXTransport, runDir string, resolved *config.Resolved) (*CMUXOpenCode, error) {
+func NewCMUXOpenCode(ctx context.Context, transport *CMUXTransport, runDir string, resolved *config.Resolved, recipientIDs ...string) (*CMUXOpenCode, error) {
+	return newVisibleOpenCode(ctx, transport, nil, runDir, resolved, recipientIDs...)
+}
+
+func newVisibleOpenCode(ctx context.Context, transport *CMUXTransport, view OpenCodeTerminalView, runDir string, resolved *config.Resolved, recipientIDs ...string) (*CMUXOpenCode, error) {
 	if transport == nil || transport.db == nil || resolved == nil || resolved.Workflow == nil || !filepath.IsAbs(runDir) {
-		return nil, errors.New("cmux OpenCode requires transport, workflow and absolute run directory")
+		return nil, errors.New("OpenCode API requires transport, workflow and absolute run directory")
 	}
-	a := &CMUXOpenCode{transport: transport, runDir: runDir, config: resolved, seats: map[string]cmuxOpenCodeSeat{}}
+	a := &CMUXOpenCode{transport: transport, view: view, runDir: runDir, config: resolved, seats: map[string]cmuxOpenCodeSeat{}}
+	recipients := map[string]bool{}
+	for _, id := range recipientIDs {
+		if id == "" || recipients[id] || resolved.Agents[id].Tool != "opencode" {
+			return nil, errors.New("OpenCode API recipients must be unique configured OpenCode agents")
+		}
+		recipients[id] = true
+	}
 	run, err := transport.db.GetRun(ctx)
 	if err != nil {
 		return nil, err
 	}
-	bindings, err := transport.db.CMUXRegistrations(ctx, run.RunID)
+	_, current, err := transport.db.ReadState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for id, role := range resolved.Agents {
-		if role.Tool != "opencode" {
+	for _, saved := range current {
+		id := saved.AgentID
+		role := resolved.Agents[id]
+		if role.Tool != "opencode" || id == resolved.Lead {
 			continue
 		}
-		actor := store.MessageActor{RunID: run.RunID, AgentID: id, Generation: 1}
-		found := false
-		for _, b := range bindings {
-			if b.AgentID == id {
-				actor.Generation, found = b.Generation, true
-				break
-			}
+		if len(recipients) != 0 && !recipients[id] {
+			continue
 		}
-		if !found {
-			return nil, errors.New("OpenCode seat has no cmux registration")
-		}
+		actor := store.MessageActor{RunID: run.RunID, AgentID: id, Generation: saved.Generation}
 		binding, err := transport.db.CMUXSurface(ctx, actor)
 		if err != nil {
 			return nil, err
 		}
-		var seat cmuxOpenCodeSeat
-		var resolveErr error
-		ready, cancel := context.WithTimeout(ctx, 20*time.Second)
-		for {
-			seat, resolveErr = a.resolve(ready, binding, role)
-			if resolveErr == nil {
-				break
+		var endpoint OpenCodeEndpoint
+		err = waitOpenCode(ctx, func(ctx context.Context) error {
+			var err error
+			endpoint, err = readOpenCodeEndpoint(runDir, id)
+			if err != nil {
+				return err
 			}
-			select {
-			case <-ready.Done():
-				cancel()
-				return nil, errors.New("OpenCode managed TUI did not publish a valid session within 20s")
-			case <-time.After(250 * time.Millisecond):
+			if endpoint.Directory != role.Cwd || endpoint.SurfaceID != binding.SurfaceID {
+				return errors.New("OpenCode API descriptor differs from launched seat")
 			}
+			var health struct {
+				Healthy bool `json:"healthy"`
+			}
+			if err := endpoint.call(ctx, "GET", "/global/health", nil, &health); err != nil {
+				return err
+			}
+			if !health.Healthy {
+				return errors.New("OpenCode API is not healthy")
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		cancel()
-		if err := transport.db.BindCMUXNativeSession(ctx, actor, binding, seat.session); err != nil {
+		seat := cmuxOpenCodeSeat{binding: binding, api: endpoint, session: saved.NativeSessionID}
+		if seat.session == "" {
+			seat.session, err = a.createSession(ctx, seat, role)
+			if err != nil {
+				return nil, err
+			}
+			if err := transport.db.BindCMUXNativeSession(ctx, actor, binding, seat.session); err != nil {
+				return nil, err
+			}
+		} else if _, err := a.verifySessionBinding(ctx, seat); err != nil {
 			return nil, err
 		}
 		a.seats[id] = seat
@@ -113,115 +159,199 @@ func NewCMUXOpenCode(ctx context.Context, transport *CMUXTransport, runDir strin
 	return a, nil
 }
 
-func (a *CMUXOpenCode) resolve(ctx context.Context, binding store.SurfaceRegistration, role config.ResolvedAgent) (cmuxOpenCodeSeat, error) {
-	evidence := a.transport.capture(ctx, []string{"surface", "resume", "show", "--surface", binding.SurfaceID, "--json"}, binding)
-	if evidence.ExitCode != 0 || evidence.Truncated {
-		return cmuxOpenCodeSeat{}, errors.New("OpenCode cmux resume binding unavailable")
+func waitOpenCode(ctx context.Context, check func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var last error
+	for {
+		if last = check(ctx); last == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("OpenCode readiness failed: %w", last)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	var data struct {
+}
+
+func (a *CMUXOpenCode) createSession(ctx context.Context, seat cmuxOpenCodeSeat, role config.ResolvedAgent) (string, error) {
+	// Put a short unique view marker first so it remains visible on narrow panes.
+	// A resume hook can update before the TUI consumes its navigation event.
+	body := map[string]any{"title": "AF-" + rand.Text()[:8] + " " + seat.binding.AgentID}
+	if role.Permissions == "full" {
+		body["permission"] = []map[string]string{{"permission": "*", "pattern": "*", "action": "allow"}}
+	}
+	var session openCodeSession
+	if err := seat.api.call(ctx, "POST", "/session", body, &session); err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(session.ID, "ses_") || session.Directory != role.Cwd {
+		return "", errors.New("OpenCode created session identity mismatch")
+	}
+	// An empty session can render without a header on narrow panes. A noReply
+	// marker gives navigation an observable target without invoking the model.
+	markerID := openCodeMessageID("navigation:" + session.ID)
+	markerText := session.Title + "\nAgentFlow navigation marker only. No task is assigned; wait for a formal AgentFlow dispatch."
+	marker := map[string]any{"messageID": markerID, "noReply": true, "parts": []map[string]string{{"type": "text", "text": markerText}}}
+	if err := seat.api.call(ctx, "POST", "/session/"+url.PathEscape(session.ID)+"/message", marker, nil); err != nil {
+		var observed openCodeAPIMessage
+		if lookupErr := seat.api.call(ctx, "GET", "/session/"+url.PathEscape(session.ID)+"/message/"+markerID, nil, &observed); lookupErr != nil || observed.Info.ID != markerID || observed.Info.SessionID != session.ID || observed.Info.Role != "user" {
+			return "", err
+		}
+		matched := false
+		for _, part := range observed.Parts {
+			matched = matched || part.Type == "text" && part.Text == markerText
+		}
+		if !matched {
+			return "", err
+		}
+	}
+	var selected bool
+	if err := seat.api.call(ctx, "POST", "/tui/select-session", map[string]string{"sessionID": session.ID}, &selected); err != nil {
+		return "", err
+	}
+	if !selected {
+		return "", errors.New("OpenCode TUI refused session selection")
+	}
+	seat.session = session.ID
+	if err := waitOpenCode(ctx, func(ctx context.Context) error {
+		if err := a.verifyVisible(ctx, seat); err == nil {
+			return nil
+		}
+		// Repeating navigation to an existing session is safe; it never creates
+		// a conversation, sends another prompt, or resets the running task.
+		var selected bool
+		if err := seat.api.call(ctx, "POST", "/tui/select-session", map[string]string{"sessionID": seat.session}, &selected); err != nil {
+			return err
+		}
+		return errors.New("OpenCode session navigation acknowledged; waiting for the pane to render its session title")
+	}); err != nil {
+		return "", err
+	}
+	return session.ID, nil
+}
+
+func (a *CMUXOpenCode) verifyVisible(ctx context.Context, seat cmuxOpenCodeSeat) error {
+	session, err := a.verifySessionBinding(ctx, seat)
+	if err != nil {
+		return err
+	}
+	if a.view != nil {
+		return a.view.VerifyVisible(ctx, seat.binding, seat.api, seat.session, session.Title)
+	}
+	view := a.transport.capture(ctx, []string{"read-screen", "--surface", seat.binding.SurfaceID}, seat.binding)
+	marker := session.Title
+	if strings.HasPrefix(marker, "AF-") {
+		marker = strings.Fields(marker)[0]
+	}
+	if strings.TrimSpace(marker) == "" || view.ExitCode != 0 || view.Truncated || !strings.Contains(view.Stdout, marker) {
+		return &store.MessagingError{Code: "OPENCODE_VIEW_NOT_READY", Path: "session.view", Message: "OpenCode API session exists but its title is not rendered in the worker pane; task dispatch requires the visible session"}
+	}
+	return nil
+}
+
+// Once a dispatch is accepted, history collection is fenced by the exact pane,
+// checkpoint, API session and parent user message. A responsive TUI may hide its
+// title after resize; that presentation change must not strand an accepted turn.
+func (a *CMUXOpenCode) verifySessionBinding(ctx context.Context, seat cmuxOpenCodeSeat) (openCodeSession, error) {
+	if a.view != nil {
+		if err := a.view.VerifySession(ctx, seat.binding, seat.api, seat.session); err != nil {
+			return openCodeSession{}, err
+		}
+		var session openCodeSession
+		if err := seat.api.call(ctx, "GET", "/session/"+url.PathEscape(seat.session), nil, &session); err != nil {
+			return session, err
+		}
+		if session.ID != seat.session || session.Directory != seat.api.Directory {
+			return openCodeSession{}, errors.New("OpenCode API session identity mismatch")
+		}
+		return session, nil
+	}
+	e := a.transport.capture(ctx, []string{"surface", "resume", "show", "--surface", seat.binding.SurfaceID, "--json"}, seat.binding)
+	var observed struct {
 		SurfaceRef   string `json:"surface_ref"`
 		WorkspaceRef string `json:"workspace_ref"`
 		Resume       struct {
 			Kind       string `json:"kind"`
 			Checkpoint string `json:"checkpoint_id"`
 			Cwd        string `json:"cwd"`
-			Launch     struct {
-				Executable string `json:"executable_path"`
-			} `json:"launch_command"`
 		} `json:"resume_binding"`
 	}
-	if json.Unmarshal([]byte(evidence.Stdout), &data) != nil || data.SurfaceRef != binding.SurfaceRef || data.WorkspaceRef != binding.WorkspaceRef ||
-		data.Resume.Kind != "opencode" || data.Resume.Cwd != role.Cwd || !identityText(data.Resume.Checkpoint) ||
-		!filepath.IsAbs(data.Resume.Launch.Executable) || filepath.Base(data.Resume.Launch.Executable) != "opencode" {
-		return cmuxOpenCodeSeat{}, errors.New("OpenCode cmux resume binding does not match frozen seat")
+	if e.ExitCode != 0 || e.Truncated || json.Unmarshal([]byte(e.Stdout), &observed) != nil || observed.SurfaceRef != seat.binding.SurfaceRef || observed.WorkspaceRef != seat.binding.WorkspaceRef || observed.Resume.Kind != "opencode" || observed.Resume.Checkpoint != seat.session || observed.Resume.Cwd != seat.api.Directory {
+		return openCodeSession{}, errors.New("OpenCode visible TUI session differs from API session or pane is closed")
 	}
-	seat := cmuxOpenCodeSeat{binding: binding, session: data.Resume.Checkpoint, binary: data.Resume.Launch.Executable}
-	if err := a.verifySession(ctx, seat, role.Cwd); err != nil {
-		return cmuxOpenCodeSeat{}, errors.New("OpenCode session does not match frozen seat")
+	var session openCodeSession
+	if err := seat.api.call(ctx, "GET", "/session/"+url.PathEscape(seat.session), nil, &session); err != nil {
+		return openCodeSession{}, err
 	}
-	return seat, nil
+	if session.ID != seat.session || session.Directory != seat.api.Directory {
+		return openCodeSession{}, errors.New("OpenCode API session identity mismatch")
+	}
+	return session, nil
 }
 
-func (a *CMUXOpenCode) query(ctx context.Context, seat cmuxOpenCodeSeat, cwd, query string, result any) error {
-	body, _, truncated, err := captureNative(ctx, Command{Binary: seat.binary, Args: []string{"db", query, "--format", "json"}}, cwd, "")
-	if err != nil || truncated {
-		return errors.New("OpenCode session query failed")
-	}
-	d := json.NewDecoder(strings.NewReader(string(body)))
-	if d.Decode(result) != nil || d.Decode(new(any)) != io.EOF {
-		return errors.New("OpenCode session query response invalid")
-	}
-	return nil
-}
+func (*CMUXOpenCode) SupportsFresh() bool { return true }
 
-func openCodeSQLLiteral(value string) (string, error) {
-	if strings.IndexByte(value, 0) >= 0 {
-		return "", errors.New("OpenCode query value contains NUL")
-	}
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'", nil
-}
-
-func (a *CMUXOpenCode) verifySession(ctx context.Context, seat cmuxOpenCodeSeat, cwd string) error {
-	id, err := openCodeSQLLiteral(seat.session)
-	if err != nil {
-		return err
-	}
-	var rows []openCodeSession
-	if err := a.query(ctx, seat, cwd, "SELECT id, directory FROM session WHERE id = "+id, &rows); err != nil {
-		return err
-	}
-	if len(rows) != 1 || rows[0].ID != seat.session || rows[0].Directory != cwd {
-		return errors.New("OpenCode session identity mismatch")
-	}
-	return nil
-}
-
-func (a *CMUXOpenCode) idle(ctx context.Context, seat cmuxOpenCodeSeat, cwd string) (bool, error) {
-	id, err := openCodeSQLLiteral(seat.session)
-	if err != nil {
-		return false, err
-	}
-	var rows []openCodeMessage
-	query := "SELECT id, COALESCE(json_extract(data, '$.parentID'), '') AS parent_id, " +
-		"COALESCE(json_extract(data, '$.role'), '') AS role, COALESCE(json_extract(data, '$.finish'), '') AS finish, " +
-		"COALESCE(json_extract(data, '$.time.completed'), 0) AS completed FROM message WHERE session_id = " + id +
-		" ORDER BY time_created DESC, id DESC LIMIT 1"
-	if err := a.query(ctx, seat, cwd, query, &rows); err != nil {
-		return false, err
-	}
-	if len(rows) != 1 {
-		return false, errors.New("OpenCode session has no messages")
-	}
-	last := rows[0]
-	return last.Role == "assistant" && last.Completed > 0 && last.Finish == "stop", nil
-}
-
-func (*CMUXOpenCode) SupportsFresh() bool { return false }
+func (*CMUXOpenCode) ManagedSessionAPI() bool { return true }
 
 func (a *CMUXOpenCode) Inspect(ctx context.Context, s SeatSnapshot) (InputState, error) {
 	seat, ok := a.seats[s.AgentID]
-	role, configured := a.config.Agents[s.AgentID]
-	if !ok || !configured || s.Tool != "opencode" || s.Status != Ready || s.Native.SessionID != seat.session ||
-		s.Native.WorkspaceID != seat.binding.WorkspaceID || s.Native.SurfaceID != seat.binding.SurfaceID {
-		return InputState{}, errors.New("OpenCode managed TUI binding mismatch")
+	if !ok || s.Tool != "opencode" || s.Status != Ready || s.Native.SessionID != seat.session || s.Native.WorkspaceID != seat.binding.WorkspaceID || s.Native.SurfaceID != seat.binding.SurfaceID {
+		return InputState{}, errors.New("OpenCode API seat binding mismatch")
 	}
-	current, err := a.resolve(ctx, seat.binding, role)
-	if err != nil || current.session != seat.session || current.binary != seat.binary {
-		return InputState{}, errors.New("OpenCode managed TUI binding changed")
-	}
-	idle, err := a.idle(ctx, seat, role.Cwd)
+	session, err := a.verifySessionBinding(ctx, seat)
 	if err != nil {
 		return InputState{}, err
 	}
-	return InputState{Actor: seatActor(s), Native: s.Native, Verified: true, Busy: !idle}, nil
+	// Orca has no provider checkpoint metadata. Before a new dispatch, require
+	// the exact API session's marker on the rendered terminal as well as the
+	// saved PTY identity. Accepted results can still be read after a resize.
+	if a.view != nil {
+		if err := a.view.VerifyVisible(ctx, seat.binding, seat.api, seat.session, session.Title); err != nil {
+			return InputState{}, err
+		}
+	}
+	var statuses map[string]struct {
+		Type string `json:"type"`
+	}
+	if err := seat.api.call(ctx, "GET", "/session/status", nil, &statuses); err != nil {
+		return InputState{}, err
+	}
+	status := statuses[seat.session].Type
+	return InputState{Actor: seatActor(s), Native: s.Native, Verified: true, Busy: status != "" && status != "idle"}, nil
 }
 
-func (*CMUXOpenCode) Reset(context.Context, ResetRequest) (NativeBinding, error) {
-	return NativeBinding{}, errors.New("managed OpenCode fresh reset is unsupported")
+func (a *CMUXOpenCode) Reset(ctx context.Context, r ResetRequest) (NativeBinding, error) {
+	seat, ok := a.seats[r.Previous.AgentID]
+	if !ok || seat.session != r.Previous.Native.SessionID || r.Generation != r.Previous.Generation+1 {
+		return NativeBinding{}, errors.New("OpenCode fresh session binding mismatch")
+	}
+	state, err := a.Inspect(ctx, r.Previous)
+	if err != nil {
+		return NativeBinding{}, err
+	}
+	if state.Busy {
+		return NativeBinding{}, errors.New("OpenCode fresh session requires idle worker")
+	}
+	session, err := a.createSession(ctx, seat, a.config.Agents[r.Previous.AgentID])
+	if err != nil {
+		return NativeBinding{}, err
+	}
+	return NativeBinding{SessionID: session, WorkspaceID: seat.binding.WorkspaceID, SurfaceID: seat.binding.SurfaceID}, nil
 }
 
-func (*CMUXOpenCode) WaitReady(context.Context, ResetRequest, NativeBinding) (Registration, error) {
-	return Registration{}, errors.New("managed OpenCode fresh reset is unsupported")
+func (a *CMUXOpenCode) WaitReady(ctx context.Context, r ResetRequest, native NativeBinding) (Registration, error) {
+	seat, ok := a.seats[r.Previous.AgentID]
+	if !ok || seat.session != r.Previous.Native.SessionID || native.SessionID == seat.session || native.WorkspaceID != seat.binding.WorkspaceID || native.SurfaceID != seat.binding.SurfaceID || r.Generation != r.Previous.Generation+1 {
+		return Registration{}, errors.New("OpenCode fresh session confirmation mismatch")
+	}
+	seat.session = native.SessionID
+	if err := a.verifyVisible(ctx, seat); err != nil {
+		return Registration{}, err
+	}
+	a.seats[r.Previous.AgentID] = seat
+	return Registration{Actor: ipc.Actor{RunID: r.Previous.RunID, AgentID: r.Previous.AgentID, Generation: r.Generation}, Tool: "opencode", Native: native, Status: Ready}, nil
 }
 
 func (a *CMUXOpenCode) resultPath(id string) string {
@@ -229,155 +359,128 @@ func (a *CMUXOpenCode) resultPath(id string) string {
 	return filepath.Join(a.runDir, "cmux-opencode-result-"+hex.EncodeToString(sum[:])+".json")
 }
 
+func openCodeMessageID(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return "msg_" + hex.EncodeToString(sum[:16])
+}
+
 func (a *CMUXOpenCode) Submit(ctx context.Context, s SeatSnapshot, m store.Message) (Submission, error) {
 	state, err := a.Inspect(ctx, s)
-	if err != nil || state.Busy || m.RunID != s.RunID || m.Recipient != s.AgentID || m.Kind != "assign" {
-		return Submission{}, submitFailure("CMUX_OPENCODE_NOT_IDLE", "UNKNOWN")
+	if err != nil {
+		return Submission{}, &SubmitNotAttemptedError{Coordination: "INPUT_UNVERIFIED", Err: err}
+	}
+	if state.Busy {
+		return Submission{}, &SubmitNotAttemptedError{Coordination: "SEAT_BUSY"}
+	}
+	if m.RunID != s.RunID || m.Recipient != s.AgentID || m.Kind != "assign" {
+		return Submission{}, &SubmitNotAttemptedError{Coordination: "BINDING_UNVERIFIED", Err: errors.New("OpenCode assignment identity differs")}
 	}
 	seat := a.seats[s.AgentID]
-	path := a.resultPath(m.ID)
-	if err := privateParent(path); err != nil {
+	capture := cmuxOpenCodeCapture{Seat: s, MessageID: m.ID, UserID: openCodeMessageID(m.ID)}
+	// Persist the correlation before the request. A timeout can later be resolved
+	// by reading this exact message; it never authorizes sending a second prompt.
+	if err := writePrivateJSON(a.resultPath(m.ID), capture, true); err != nil {
 		return Submission{}, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return Submission{}, submitFailure("CMUX_OPENCODE_EVIDENCE_EXISTS", "UNKNOWN")
+	role := a.config.Agents[s.AgentID]
+	prompt := "AgentFlow dispatch ID: " + m.ID + "\n" + workflowNativePrompt(m.Body) + "\nRole instructions for this assignment:\n" + role.Prompt + "\nThe current user task governs scope. Return exactly the result JSON specified above."
+	body := map[string]any{"messageID": capture.UserID, "parts": []map[string]string{{"type": "text", "text": prompt}}}
+	if role.Model != "" {
+		provider, model, ok := strings.Cut(role.Model, "/")
+		if !ok {
+			return Submission{}, errors.New("OpenCode model must be provider/model")
+		}
+		body["model"] = map[string]string{"providerID": provider, "modelID": model}
 	}
-	defer f.Close()
-	marker := "AgentFlow dispatch ID: " + m.ID
-	prompt := marker + "\n" + workflowNativePrompt(m.Body)
-	paste := a.transport.capture(ctx, []string{"send", "--paste", "--workspace", seat.binding.WorkspaceID, "--surface", seat.binding.SurfaceID, "--", prompt}, seat.binding)
-	if paste.ExitCode != 0 || paste.Truncated {
-		return Submission{}, submitFailure("CMUX_OPENCODE_PASTE_FAILED", "UNKNOWN")
-	}
-	enter := a.transport.capture(ctx, []string{"send-key", "--workspace", seat.binding.WorkspaceID, "--surface", seat.binding.SurfaceID, "enter"}, seat.binding)
-	if enter.ExitCode != 0 || enter.Truncated {
-		return Submission{}, submitFailure("CMUX_OPENCODE_SUBMIT_FAILED", "UNKNOWN")
-	}
-	result, err := a.waitResult(ctx, seat, a.config.Agents[s.AgentID].Cwd, marker)
-	if err != nil {
+	if err := seat.api.call(ctx, "POST", "/session/"+url.PathEscape(seat.session)+"/prompt_async", body, nil); err != nil {
+		capture.Failure = err.Error()
+		_ = writePrivateJSON(a.resultPath(m.ID), capture, false)
 		return Submission{}, err
 	}
-	capture := cmuxOpenCodeCapture{Seat: s, MessageID: m.ID, UserID: result.userID, Assistant: result.assistantID, FinalText: result.text, Completed: true}
-	if json.NewEncoder(f).Encode(capture) != nil || f.Sync() != nil {
-		return Submission{}, submitFailure("CMUX_OPENCODE_EVIDENCE_WRITE_FAILED", "UNKNOWN")
-	}
-	return Submission{Actor: seatActor(s), Native: s.Native, Accepted: true, Channel: "cmux-opencode-tui"}, nil
+	return Submission{Actor: seatActor(s), Native: s.Native, Accepted: true, Channel: "opencode-session-api"}, nil
 }
 
-type openCodeResult struct{ userID, assistantID, text string }
-
-func (a *CMUXOpenCode) waitResult(ctx context.Context, seat cmuxOpenCodeSeat, cwd, marker string) (openCodeResult, error) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		userID, err := a.userMessage(ctx, seat, cwd, marker)
-		if err != nil {
-			return openCodeResult{}, submitFailure("CMUX_OPENCODE_RESULT_UNKNOWN", "UNKNOWN")
-		}
-		if userID != "" {
-			result, complete, err := a.assistantResult(ctx, seat, cwd, userID)
-			if err != nil {
-				return openCodeResult{}, submitFailure("CMUX_OPENCODE_RESULT_UNKNOWN", "UNKNOWN")
-			}
-			if complete {
-				return result, nil
+// ResolveSubmission is read only at the provider. It resolves a lost HTTP
+// response by the precommitted native message ID; it never resends a prompt.
+func (a *CMUXOpenCode) ResolveSubmission(ctx context.Context, s SeatSnapshot, m store.Message) (Submission, error) {
+	data, err := os.ReadFile(a.resultPath(m.ID))
+	var capture cmuxOpenCodeCapture
+	if err != nil || json.Unmarshal(data, &capture) != nil || capture.UserID != openCodeMessageID(m.ID) || capture.Seat.Native != s.Native || capture.MessageID != m.ID {
+		return Submission{}, errors.New("OpenCode submission receipt unavailable")
+	}
+	seat := a.seats[s.AgentID]
+	var message openCodeAPIMessage
+	err = seat.api.call(ctx, "GET", "/session/"+url.PathEscape(seat.session)+"/message/"+capture.UserID, nil, &message)
+	if err == nil && message.Info.ID == capture.UserID && message.Info.SessionID == s.Native.SessionID && message.Info.Role == "user" {
+		for _, part := range message.Parts {
+			if part.Type == "text" && strings.HasPrefix(part.Text, "AgentFlow dispatch ID: "+m.ID+"\n") {
+				return Submission{Actor: seatActor(s), Native: s.Native, Accepted: true, Channel: "opencode-session-api"}, nil
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return openCodeResult{}, submitFailure("CMUX_OPENCODE_RESULT_UNKNOWN", "UNKNOWN")
-		case <-ticker.C:
-		}
 	}
-}
-
-func (a *CMUXOpenCode) userMessage(ctx context.Context, seat cmuxOpenCodeSeat, cwd, prompt string) (string, error) {
-	session, err := openCodeSQLLiteral(seat.session)
-	if err != nil {
-		return "", err
+	if capture.Failure != "" {
+		return Submission{}, &store.MessagingError{Code: "OPENCODE_SUBMIT_FAILED", Path: "workflow.dispatch", Message: capture.Failure + "; no matching user message confirmed, prompt was not resent"}
 	}
-	needle, err := openCodeSQLLiteral(prompt)
-	if err != nil {
-		return "", err
-	}
-	query := "SELECT m.id FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = " + session +
-		" AND json_extract(m.data, '$.role') = 'user' AND json_extract(p.data, '$.type') = 'text' AND " +
-		"instr(COALESCE(json_extract(p.data, '$.text'), ''), " + needle + ") > 0 ORDER BY m.time_created DESC LIMIT 1"
-	var rows []struct {
-		ID string `json:"id"`
-	}
-	if err := a.query(ctx, seat, cwd, query, &rows); err != nil {
-		return "", err
-	}
-	if len(rows) == 0 {
-		return "", nil
-	}
-	return rows[0].ID, nil
-}
-
-func (a *CMUXOpenCode) assistantResult(ctx context.Context, seat cmuxOpenCodeSeat, cwd, userID string) (openCodeResult, bool, error) {
-	session, err := openCodeSQLLiteral(seat.session)
-	if err != nil {
-		return openCodeResult{}, false, err
-	}
-	parent, err := openCodeSQLLiteral(userID)
-	if err != nil {
-		return openCodeResult{}, false, err
-	}
-	query := "SELECT id FROM message WHERE session_id = " + session + " AND json_extract(data, '$.role') = 'assistant' AND " +
-		"json_extract(data, '$.parentID') = " + parent + " AND json_extract(data, '$.finish') = 'stop' AND " +
-		"COALESCE(json_extract(data, '$.time.completed'), 0) > 0 ORDER BY time_created DESC, id DESC LIMIT 1"
-	var messages []struct {
-		ID string `json:"id"`
-	}
-	if err := a.query(ctx, seat, cwd, query, &messages); err != nil {
-		return openCodeResult{}, false, err
-	}
-	if len(messages) == 0 {
-		return openCodeResult{}, false, nil
-	}
-	messageID, err := openCodeSQLLiteral(messages[0].ID)
-	if err != nil {
-		return openCodeResult{}, false, err
-	}
-	query = "SELECT json_extract(data, '$.text') AS text FROM part WHERE message_id = " + messageID +
-		" AND json_extract(data, '$.type') = 'text' ORDER BY time_created, id"
-	var parts []struct {
-		Text string `json:"text"`
-	}
-	if err := a.query(ctx, seat, cwd, query, &parts); err != nil {
-		return openCodeResult{}, false, err
-	}
-	var text strings.Builder
-	for _, part := range parts {
-		if text.Len()+len(part.Text) > 4*1024*1024 {
-			return openCodeResult{}, false, errors.New("OpenCode result exceeds capture limit")
-		}
-		text.WriteString(part.Text)
-	}
-	if text.Len() == 0 {
-		return openCodeResult{}, false, nil
-	}
-	return openCodeResult{userID: userID, assistantID: messages[0].ID, text: text.String()}, true, nil
+	return Submission{}, &store.MessagingError{Code: "OPENCODE_SUBMIT_UNKNOWN", Path: "workflow.dispatch", Message: "submission response was lost and no matching user message is confirmed; prompt was not resent"}
 }
 
 func (a *CMUXOpenCode) WorkflowReply(ctx context.Context, s SeatSnapshot, m store.Message, c loopcore.Cursor) (ReplyMessage, loopcore.Event, error) {
 	if ctx.Err() != nil || c.DispatchID != m.ID {
-		return ReplyMessage{}, loopcore.Event{}, errors.New("OpenCode workflow binding mismatch")
+		return ReplyMessage{}, loopcore.Event{}, errors.New("OpenCode result dispatch mismatch")
 	}
-	f, err := os.Open(a.resultPath(m.ID))
-	if err != nil {
-		return ReplyMessage{}, loopcore.Event{}, err
-	}
-	defer f.Close()
+	data, err := os.ReadFile(a.resultPath(m.ID))
 	var capture cmuxOpenCodeCapture
-	d := json.NewDecoder(io.LimitReader(f, 4*1024*1024))
-	d.DisallowUnknownFields()
-	if d.Decode(&capture) != nil || d.Decode(new(any)) != io.EOF || !capture.Completed || capture.MessageID != m.ID || seatActor(capture.Seat) != seatActor(s) || capture.Seat.Native != s.Native || capture.Seat.Tool != s.Tool || capture.UserID == "" || capture.Assistant == "" {
-		return ReplyMessage{}, loopcore.Event{}, errors.New("OpenCode workflow capture invalid")
+	if err != nil || json.Unmarshal(data, &capture) != nil || capture.MessageID != m.ID || capture.UserID != openCodeMessageID(m.ID) || seatActor(capture.Seat) != seatActor(s) || capture.Seat.Native != s.Native {
+		return ReplyMessage{}, loopcore.Event{}, errors.New("OpenCode result receipt invalid")
 	}
-	return workflowNativeReply("cmux-opencode:", capture.FinalText, s, m, c)
+	if !capture.Completed {
+		seat, ok := a.seats[s.AgentID]
+		if !ok || seat.session != s.Native.SessionID {
+			return ReplyMessage{}, loopcore.Event{}, errors.New("OpenCode result session binding changed")
+		}
+		if _, err := a.verifySessionBinding(ctx, seat); err != nil {
+			return ReplyMessage{}, loopcore.Event{}, err
+		}
+		var messages []openCodeAPIMessage
+		if err := seat.api.call(ctx, "GET", "/session/"+url.PathEscape(seat.session)+"/message?limit=100", nil, &messages); err != nil {
+			return ReplyMessage{}, loopcore.Event{}, err
+		}
+		for i := len(messages) - 1; i >= 0; i-- {
+			message := messages[i]
+			info := message.Info
+			if info.SessionID != s.Native.SessionID || info.ParentID != capture.UserID || info.Role != "assistant" {
+				continue
+			}
+			if len(info.Error) > 0 && string(info.Error) != "null" {
+				return ReplyMessage{}, loopcore.Event{}, &store.MessagingError{Code: "OPENCODE_TURN_FAILED", Path: "workflow.result", Message: "OpenCode reported a failed turn; inspect the worker session"}
+			}
+			if info.Time.Completed > 0 && info.Finish != "" && info.Finish != "stop" && info.Finish != "tool-calls" {
+				return ReplyMessage{}, loopcore.Event{}, &store.MessagingError{Code: "OPENCODE_TURN_INCOMPLETE", Path: "workflow.result", Message: "OpenCode turn ended without a complete final answer; inspect the worker session"}
+			}
+			if info.Time.Completed == 0 || info.Finish != "stop" {
+				continue
+			}
+			var text strings.Builder
+			for _, part := range message.Parts {
+				if part.Type == "text" {
+					text.WriteString(part.Text)
+				}
+			}
+			capture.Assistant, capture.FinalText, capture.Completed = info.ID, text.String(), true
+			if err := writePrivateJSON(a.resultPath(m.ID), capture, false); err != nil {
+				return ReplyMessage{}, loopcore.Event{}, err
+			}
+			break
+		}
+		if !capture.Completed {
+			return ReplyMessage{}, loopcore.Event{}, ErrWorkflowPending
+		}
+	}
+	reply, event, err := workflowNativeReply("opencode-api:", capture.FinalText, s, m, c)
+	if err != nil {
+		return ReplyMessage{}, loopcore.Event{}, &store.MessagingError{Code: "WORKFLOW_RESULT_INVALID", Path: "workflow.result", Message: "worker final result is not valid workflow JSON; inspect retained result receipt"}
+	}
+	return reply, event, nil
 }
 
 var _ ResetAdapter = (*CMUXOpenCode)(nil)

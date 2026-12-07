@@ -1,4 +1,5 @@
 # Logical roles only: --headless-opencode never creates or operates terminal panes.
+# Use the matching headless flag for its intended bounded-process behavior.
 version: 1
 name: headless-opencode-v1
 terminal: cmux

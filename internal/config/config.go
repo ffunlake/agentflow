@@ -91,8 +91,8 @@ func Validate(c *Config) error {
 			return invalid(field.path, "must be non-empty")
 		}
 	}
-	if c.Terminal != "cmux" {
-		return invalid("terminal", "must be cmux")
+	if c.Terminal != "cmux" && c.Terminal != "orca" {
+		return invalid("terminal", "must be cmux or orca")
 	}
 	if err := validateOptions("defaults", c.Defaults.Tool, c.Defaults.Cwd, c.Defaults.Permissions, c.Defaults.Session); err != nil {
 		return err

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"agentflow/internal/config"
 	"agentflow/internal/runtime"
 )
 
@@ -43,7 +44,7 @@ func TestSeatStrictArgumentsAndHiddenHelp(t *testing.T) {
 func TestManagedWorkflowPromptUsesExplicitRuntime(t *testing.T) {
 	command := runtime.Command{Binary: "/tool", Args: []string{"--prompt", "base"}}
 	seat := runtime.SeatSnapshot{RunID: "run-1", AgentID: "main", Generation: 1}
-	got := addManagedWorkflowPrompt(command, seat, "/private/bin/agentflow", "/private/run dir", "", true)
+	got := addManagedWorkflowPrompt(command, seat, "/private/bin/agentflow", "/private/run dir", "", true, nil, false)
 	if !strings.Contains(got.Args[len(got.Args)-1], "'/private/bin/agentflow' workflow start") ||
 		!strings.Contains(got.Args[len(got.Args)-1], "--run-dir '/private/run dir'") ||
 		!strings.Contains(got.Args[len(got.Args)-1], "--request-id task-$(date +%s%N)") ||
@@ -55,15 +56,31 @@ func TestManagedWorkflowPromptUsesExplicitRuntime(t *testing.T) {
 		strings.Contains(got.Args[len(got.Args)-1], `--task "任务内容"`) {
 		t.Fatalf("missing explicit workflow command: %q", got.Args[len(got.Args)-1])
 	}
-	initial := addManagedWorkflowPrompt(command, seat, "/private/bin/agentflow", "/private/run dir", "task text", true)
-	if !strings.Contains(initial.Args[len(initial.Args)-1], "already accepted and dispatched") || !strings.Contains(initial.Args[len(initial.Args)-1], "task text") || strings.Contains(initial.Args[len(initial.Args)-1], "Workflow start rule") || !strings.Contains(initial.Args[len(initial.Args)-1], "REVISION_FROM_STATUS_JSON") {
+	initial := addManagedWorkflowPrompt(command, seat, "/private/bin/agentflow", "/private/run dir", "task text", true, nil, false)
+	if !strings.Contains(initial.Args[len(initial.Args)-1], "already accepted this initial task") || !strings.Contains(initial.Args[len(initial.Args)-1], "task text") || strings.Contains(initial.Args[len(initial.Args)-1], "Workflow start rule") || !strings.Contains(initial.Args[len(initial.Args)-1], "REVISION_FROM_STATUS_JSON") || !strings.Contains(initial.Args[len(initial.Args)-1], "workflow status --run 'run-1' --run-dir '/private/run dir' --agent 'main' --generation 1 --revision 0 --request-id status-$(date +%s%N) --json") {
 		t.Fatalf("initial task must drain without starting twice: %q", initial.Args[len(initial.Args)-1])
 	}
-	worker := addWorkflowReplyProtocol(command, "codex")
-	if strings.Contains(worker.Args[len(worker.Args)-1], "workflow start") || !strings.Contains(worker.Args[len(worker.Args)-1], "workflow_reply") || !strings.Contains(worker.Args[len(worker.Args)-1], "sender.surface_id") || !strings.Contains(worker.Args[len(worker.Args)-1], "--from \"$AGENTFLOW_AGENT_ID\"") {
-		t.Fatalf("worker prompt lacks structured reply protocol: %q", worker.Args[len(worker.Args)-1])
+	central := addManagedWorkflowPrompt(command, seat, "/private/bin/agentflow", "/private/run dir", "", true,
+		&config.Workflow{Type: config.WorkflowLeadRouted, Workers: []string{"builder", "tester"}}, true)
+	if !strings.Contains(central.Args[len(central.Args)-1], "Every worker result returns here") ||
+		!strings.Contains(central.Args[len(central.Args)-1], "--kind dispatch --recipient <worker-id>") ||
+		!strings.Contains(central.Args[len(central.Args)-1], "--kind complete") {
+		t.Fatalf("lead-routed main prompt lacks routing decisions: %q", central.Args[len(central.Args)-1])
 	}
-	opencode := addWorkflowReplyProtocol(command, "opencode")
+	directWorkflow := &config.Workflow{Type: config.WorkflowLeadRouted, Workers: []string{"builder", "tester"}}
+	directAgents := map[string]config.ResolvedAgent{"builder": {Tool: "opencode"}, "tester": {Tool: "opencode"}}
+	if needsWorkflowReplyProtocol(directWorkflow, "main", "main", directAgents) || !needsWorkflowReplyProtocol(directWorkflow, "builder", "main", directAgents) {
+		t.Fatal("direct lead decisions must use the managed CLI prompt while workers keep their result protocol")
+	}
+	transportAgents := map[string]config.ResolvedAgent{"builder": {Tool: "codex", Session: "persistent"}, "tester": {Tool: "opencode"}}
+	if needsWorkflowReplyProtocol(directWorkflow, "main", "main", transportAgents) {
+		t.Fatal("mixed native workflow lead must use managed CLI decisions")
+	}
+	worker := addWorkflowReplyProtocol(command, "codex", true)
+	if !strings.Contains(worker.Args[len(worker.Args)-1], "collects this assistant result directly") || strings.Contains(worker.Args[len(worker.Args)-1], "using cmux agent message") {
+		t.Fatalf("Codex prompt must return a native structured result: %q", worker.Args[len(worker.Args)-1])
+	}
+	opencode := addWorkflowReplyProtocol(command, "opencode", true)
 	if !strings.Contains(opencode.Args[len(opencode.Args)-1], "collects this assistant result directly") || strings.Contains(opencode.Args[len(opencode.Args)-1], "--from \"$AGENTFLOW_AGENT_ID\"") {
 		t.Fatalf("OpenCode prompt must return native structured result, not send a cmux message: %q", opencode.Args[len(opencode.Args)-1])
 	}

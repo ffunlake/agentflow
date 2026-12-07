@@ -51,7 +51,7 @@ func nativeFailure(result SeatExecution, code string) SeatExecution {
 // NativeExecutable resolves the real CLI, skipping cmux routing/hook shims and
 // relative PATH entries. No executable or user configuration is changed.
 func NativeExecutable(name string) (string, error) {
-	if name != "opencode" && name != "codex" && name != "claude" && name != "cmux" {
+	if name != "opencode" && name != "codex" && name != "claude" && name != "cmux" && name != "orca" {
 		return "", errors.New("unsupported native executable")
 	}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {

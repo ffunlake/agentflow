@@ -271,10 +271,11 @@ func receivedMessage(ctx context.Context, tx queryRower, a MessageActor, id stri
 		// Persistence-only messaging can record receipts without invoking a
 		// native adapter. Once a native submit intent exists, however, neither
 		// ACK nor a result may turn an unconfirmed action into completed work.
-		var started bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM journal WHERE run_id = ? AND message_id = ? AND event IN ('SUBMIT_REQUESTED', 'MESSAGE_SENT'))`, m.RunID, m.ID).Scan(&started); err != nil {
+		var lastSubmitEvent string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event FROM journal WHERE run_id=? AND message_id=? AND event IN ('SUBMIT_REQUESTED','SUBMIT_NOT_ATTEMPTED','MESSAGE_SENT') ORDER BY seq DESC LIMIT 1),'')`, m.RunID, m.ID).Scan(&lastSubmitEvent); err != nil {
 			return Message{}, err
 		}
+		started := lastSubmitEvent == "SUBMIT_REQUESTED" || lastSubmitEvent == "MESSAGE_SENT"
 		confirmed, err := confirmedSessionSubmission(ctx, tx, m, record.Delivery)
 		if err != nil {
 			return Message{}, err

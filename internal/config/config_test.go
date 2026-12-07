@@ -61,6 +61,9 @@ func TestExamples(t *testing.T) {
 				t.Fatal("example defaults.cwd is required")
 			}
 			expectedCwd := filepath.Clean(*c.Defaults.Cwd)
+			if !filepath.IsAbs(expectedCwd) {
+				expectedCwd = filepath.Join(filepath.Dir(path), expectedCwd)
+			}
 			r, err := Resolve(c, ResolveOptions{})
 			if err != nil {
 				t.Fatal(err)

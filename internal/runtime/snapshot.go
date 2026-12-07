@@ -92,7 +92,7 @@ func (s *RunSnapshot) Validate() error {
 	if err != nil {
 		return err
 	}
-	if c.Version != 1 || c.Terminal != "cmux" || !identityText(c.Name) || !filepath.IsAbs(c.ContextDir) || len(plan.Seats) == 0 || len(s.Seats) != len(plan.Seats) {
+	if c.Version != 1 || (c.Terminal != "cmux" && c.Terminal != "orca") || !identityText(c.Name) || !filepath.IsAbs(c.ContextDir) || len(plan.Seats) == 0 || len(s.Seats) != len(plan.Seats) {
 		return errors.New("invalid runtime snapshot config or seat count")
 	}
 	if _, exists := c.Agents[c.Lead]; !exists {

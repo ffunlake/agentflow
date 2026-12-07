@@ -28,7 +28,7 @@ func TUICommand(a config.ResolvedAgent, binary string) (Command, error) {
 	if strings.Contains(filepath.ToSlash(binary), "/cmux-cli-shims/") {
 		return Command{}, errors.New("TUI binary must not be a cmux routing shim")
 	}
-	prompt := "You are a managed AgentFlow seat.\nUse only the frozen run, agent and workflow identity supplied by AgentFlow. Do not discover, bind, reset or create cmux windows or other agent sessions. Do not run external collaboration initialization. Wait for workflow messages and report results through the current seat.\nRole: " + a.Role + "\nFrozen role instructions:\n" + a.Prompt
+	prompt := "You are a managed AgentFlow seat.\nUse only the frozen run, agent and workflow identity supplied by AgentFlow. Do not discover, bind, reset or create terminal windows or other agent sessions. Do not run external collaboration initialization. Wait for workflow messages and report results through the current seat.\nRole: " + a.Role + "\nFrozen role instructions:\n" + a.Prompt
 	var args []string
 	switch a.Tool {
 	case "codex":
@@ -80,6 +80,10 @@ func LoadTUICommand(path, id, binary string) (Command, string, error) {
 	if err != nil {
 		return Command{}, "", err
 	}
-	command, err := TUICommand(snapshot.Config.Agents[id], binary)
+	role := snapshot.Config.Agents[id]
+	if id != snapshot.Config.Lead && DirectNativeWorkflow(snapshot.Config) {
+		role.Prompt = "STARTUP ONLY. This is a readiness check, not an assignment. Do not read files or call tools. Reply exactly READY and end this turn. Your role instructions will arrive with a subsequent AgentFlow dispatch ID."
+	}
+	command, err := TUICommand(role, binary)
 	return command, seat.Cwd, err
 }

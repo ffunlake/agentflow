@@ -5,20 +5,24 @@ import (
 	"strings"
 )
 
-// Workflow freezes a build-review chain, an approval chain, or a role pipeline.
+// Workflow freezes an OpenSpec artifact graph or a legacy workflow definition.
 type Workflow struct {
-	Type        string         `yaml:"type,omitempty" json:"type,omitempty"`
-	Flow        string         `yaml:"flow,omitempty" json:"flow,omitempty"`
-	MaxAttempts *int           `yaml:"max_attempts,omitempty" json:"max_attempts,omitempty"`
-	Entry       string         `yaml:"entry,omitempty" json:"entry,omitempty"`
-	Completion  string         `yaml:"completion,omitempty" json:"completion,omitempty"`
-	Steps       []WorkflowStep `yaml:"steps,omitempty" json:"steps,omitempty"`
+	OpenSpec    *OpenSpecWorkflow `yaml:"openspec,omitempty" json:"openspec,omitempty"`
+	Type        string            `yaml:"type,omitempty" json:"type,omitempty"`
+	Flow        string            `yaml:"flow,omitempty" json:"flow,omitempty"`
+	Workers     []string          `yaml:"workers,omitempty" json:"workers,omitempty"`
+	MaxAttempts *int              `yaml:"max_attempts,omitempty" json:"max_attempts,omitempty"`
+	Entry       string            `yaml:"entry,omitempty" json:"entry,omitempty"`
+	Completion  string            `yaml:"completion,omitempty" json:"completion,omitempty"`
+	Steps       []WorkflowStep    `yaml:"steps,omitempty" json:"steps,omitempty"`
 }
 
 const (
 	WorkflowBuildReview     = "build_review"
 	WorkflowApproval        = "approval"
 	WorkflowPipeline        = "pipeline"
+	WorkflowLeadRouted      = "lead_routed"
+	WorkflowOpenSpec        = "openspec"
 	DefaultPipelineAttempts = 3
 )
 
@@ -53,14 +57,23 @@ func ValidateWorkflow(w *Workflow, agentIDs []string, lead string) error {
 		return nil
 	}
 	typ := w.Kind()
-	if typ != WorkflowBuildReview && typ != WorkflowApproval && typ != WorkflowPipeline {
-		return invalid("workflow.type", "must be build_review, approval or pipeline")
+	if typ == WorkflowOpenSpec {
+		return validateOpenSpec(w, agentIDs, lead)
+	}
+	if w.OpenSpec != nil {
+		return invalid("workflow.openspec", "requires type: openspec")
+	}
+	if typ != WorkflowBuildReview && typ != WorkflowApproval && typ != WorkflowPipeline && typ != WorkflowLeadRouted {
+		return invalid("workflow.type", "must be openspec, build_review, approval, pipeline or lead_routed")
 	}
 	known := make(map[string]bool, len(agentIDs))
 	for _, id := range agentIDs {
 		known[id] = true
 	}
 	if typ == WorkflowPipeline {
+		if len(w.Workers) != 0 {
+			return invalid("workflow.workers", "is only valid for lead_routed")
+		}
 		if strings.TrimSpace(w.Entry) != "" || strings.TrimSpace(w.Completion) != "" || len(w.Steps) != 0 {
 			return invalid("workflow", "pipeline uses flow and cannot also define entry, completion or steps")
 		}
@@ -83,6 +96,35 @@ func ValidateWorkflow(w *Workflow, agentIDs []string, lead string) error {
 			return invalid("workflow.max_attempts", "must be between 1 and 10 when set")
 		}
 		return nil
+	}
+	if typ == WorkflowLeadRouted {
+		if w.Flow != "" || w.MaxAttempts != nil || w.Entry != "" || w.Completion != "" || len(w.Steps) != 0 {
+			return invalid("workflow", "lead_routed uses workers and cannot define flow, max_attempts, entry, completion or steps")
+		}
+		if len(w.Workers) == 0 {
+			return invalid("workflow.workers", "must contain at least one worker")
+		}
+		seen := map[string]bool{}
+		for i, id := range w.Workers {
+			path := fmt.Sprintf("workflow.workers[%d]", i)
+			if strings.TrimSpace(id) == "" || strings.ContainsRune(id, '\x00') {
+				return invalid(path, "must be non-empty and contain no NUL bytes")
+			}
+			if id == lead {
+				return invalid(path, "must not include the configured lead")
+			}
+			if !known[id] {
+				return invalid(path, "references unknown agent "+id)
+			}
+			if seen[id] {
+				return invalid(path, "duplicate worker "+id)
+			}
+			seen[id] = true
+		}
+		return nil
+	}
+	if len(w.Workers) != 0 {
+		return invalid("workflow.workers", "is only valid for lead_routed")
 	}
 	if w.Flow != "" || w.MaxAttempts != nil {
 		return invalid("workflow", "build_review and approval use entry, completion and steps; flow/max_attempts are pipeline-only")
@@ -249,6 +291,9 @@ func (w *Workflow) PipelineAttempts() int {
 
 // RuntimeSteps turns each interior flow role into one serial execution stage.
 func (w *Workflow) RuntimeSteps() []WorkflowStep {
+	if w != nil && w.Kind() == WorkflowOpenSpec {
+		return w.openSpecSteps()
+	}
 	if w == nil || w.Kind() != WorkflowPipeline {
 		if w == nil {
 			return nil
@@ -284,6 +329,12 @@ func (w *Workflow) ParticipantIDs() []string {
 			ids = append(ids, id)
 		}
 	}
+	if w.Kind() == WorkflowLeadRouted {
+		for _, id := range w.Workers {
+			add(id)
+		}
+		return ids
+	}
 	for _, step := range w.RuntimeSteps() {
 		add(step.Execute.Agent)
 		if w.Kind() == WorkflowApproval {
@@ -301,6 +352,9 @@ func cloneWorkflow(w *Workflow) *Workflow {
 	if w == nil {
 		return nil
 	}
+	if w.Kind() == WorkflowOpenSpec {
+		return cloneOpenSpecWorkflow(w)
+	}
 	var maxAttempts *int
 	if w.Kind() == WorkflowPipeline {
 		attempts := w.PipelineAttempts()
@@ -309,9 +363,9 @@ func cloneWorkflow(w *Workflow) *Workflow {
 		attempts := *w.MaxAttempts
 		maxAttempts = &attempts
 	}
-	result := &Workflow{Type: w.Type, Flow: strings.Join(w.FlowAgents(), " -> "), MaxAttempts: maxAttempts,
+	result := &Workflow{Type: w.Type, Flow: strings.Join(w.FlowAgents(), " -> "), Workers: append([]string(nil), w.Workers...), MaxAttempts: maxAttempts,
 		Entry: w.Entry, Completion: w.Completion}
-	if w.Kind() == WorkflowPipeline {
+	if w.Kind() == WorkflowPipeline || w.Kind() == WorkflowLeadRouted {
 		return result
 	}
 	result.Steps = make([]WorkflowStep, 0, len(w.Steps))

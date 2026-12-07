@@ -27,11 +27,13 @@ type CMUXWorkflowReply struct {
 }
 
 type CMUXWorkflowEvent struct {
-	Revision int64             `json:"revision"`
-	Kind     string            `json:"kind"`
-	Handoff  *loopcore.Handoff `json:"handoff,omitempty"`
-	Accepted []bool            `json:"accepted,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
+	Revision    int64             `json:"revision"`
+	Kind        string            `json:"kind"`
+	Recipient   string            `json:"recipient,omitempty"`
+	Instruction string            `json:"instruction,omitempty"`
+	Handoff     *loopcore.Handoff `json:"handoff,omitempty"`
+	Accepted    []bool            `json:"accepted,omitempty"`
+	Reason      string            `json:"reason,omitempty"`
 }
 
 func exactWorkflowObject(raw []byte, required, optional []string) (map[string]json.RawMessage, error) {
@@ -76,7 +78,7 @@ func parseCMUXWorkflowReply(body string) (*CMUXWorkflowReply, error) {
 	if _, err := exactWorkflowObject(fields["actor"], []string{"runId", "agentId", "generation"}, nil); err != nil {
 		return nil, err
 	}
-	w, err := exactWorkflowObject(fields["workflow"], []string{"revision", "kind"}, []string{"handoff", "accepted", "reason"})
+	w, err := exactWorkflowObject(fields["workflow"], []string{"revision", "kind"}, []string{"recipient", "instruction", "handoff", "accepted", "reason"})
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +141,9 @@ func (t *CMUXTransport) Collect(ctx context.Context, m store.Message, c loopcore
 		if reply == nil {
 			continue
 		}
-		event := loopcore.Event{ID: reply.RequestID, Actor: reply.Actor.AgentID, MessageID: reply.MessageID, Revision: reply.Workflow.Revision, Kind: reply.Workflow.Kind, Handoff: reply.Workflow.Handoff, Accepted: reply.Workflow.Accepted, Reason: reply.Workflow.Reason}
+		event := loopcore.Event{ID: reply.RequestID, Actor: reply.Actor.AgentID, MessageID: reply.MessageID,
+			Revision: reply.Workflow.Revision, Kind: reply.Workflow.Kind, Recipient: reply.Workflow.Recipient, Instruction: reply.Workflow.Instruction,
+			Handoff: reply.Workflow.Handoff, Accepted: reply.Workflow.Accepted, Reason: reply.Workflow.Reason}
 		saved, err := t.db.ReplyCMUXWorkflow(ctx, store.MessageCommand{Actor: messageActor(reply.Actor), RequestID: reply.RequestID, Kind: "reply", ReplyTo: reply.MessageID, Body: reply.Body, ReportStatus: reply.Status}, event,
 			store.CMUXWorkflowReceipt{Inbox: inbox.Binding, Event: evidence, RequestID: reply.RequestID})
 		if err != nil {

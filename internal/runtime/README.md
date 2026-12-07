@@ -1,5 +1,42 @@
 # Runtime planning, coordination and file context (S4–S6 partial)
 
+## Current visible workflow: provider-native APIs
+
+OpenCode workers use the TUI's authenticated loopback Session HTTP API. Codex
+workers receive tasks through native `codex queue`; an owned same-version stdio
+app-server reads persisted thread history and final results.
+Claude workers use the native inbox Unix socket and private per-launch hooks to
+associate a fixed session/cwd, dispatch input and final assistant result. Only a
+matching input hook confirms SENT; a socket write alone remains unknown. Hooks and
+submission serialize private receipt updates across processes, and terminal
+receipts cannot be overwritten by repeated hooks. Claude supports persistent
+sessions with empty args in normal CLI authentication mode. See the
+[visible Claude contract and real-test limits](../../docs/claude-visible.md).
+`SessionAdapterRouter` chooses by recipient, while cmux only verifies the bound
+surface and visible session/thread checkpoint. Workflow task text and results never
+use `cmux agent message/inbox`. Unsupported providers fail instead of falling back.
+
+OpenCode initializes each empty session with a `noReply=true` navigation marker,
+then verifies the rendered marker and cmux checkpoint before binding. This does not
+call a model. Subsequent inspect/collection validates that established surface,
+checkpoint and API session; responsive title hiding does not invalidate it. Final
+results remain correlated with the exact dispatch user message via parentID.
+
+The existing store remains the authority for accepted tasks, current conversation
+generation and dispatch ownership. A deterministic native message ID is saved
+before sending. Unknown HTTP responses are reconciled by reading that message,
+without resending. Fresh conversations retain the same registered pane. Reopening
+the managed coordinator resumes accepted work, including busy fresh reviewers.
+Provider errors retain operation/status metadata without response bodies or auth.
+
+Managed leads use `workflow start --task`, `workflow wait`, and `workflow decide`;
+the CLI resolves identity and concurrency fences internally. Generic tasks can use
+`lead_routed` so each worker report returns to main. Fixed workflow types and
+legacy explicit flags remain available. See the
+[implementation boundary](../../docs/plans/2026-11-12-session-api-simplification.md).
+The sections below describe retained APIs and historical implementation stages;
+their default-path descriptions do not override this session API path.
+
 ## CMUX workspace launcher v1
 
 Default real CLI `up` uses `BuildCMUXWorkspaceCommand(plan, CMUXWorkspaceOptions)`
@@ -30,11 +67,14 @@ it validates the supported command subset, without emulating a full terminal.
 `TUICommand` constructs native argv from the frozen role/prompt/model. `_tui-seat`
 validates the snapshot, changes cwd and execs the interactive CLI with terminal
 stdio. Codex uses its interactive default, OpenCode its default TUI plus `--prompt`,
-and Claude its interactive default with the existing bare/safe-mode choice.
+and Claude its interactive default. Managed Claude workflows replace bare mode
+with normal authentication and private hooks/settings; layouts without a workflow
+retain the existing bare/safe-mode choice.
 Prompts/models/raw args never enter layout shell source. Multiline prompts remain
 snapshot data delivered directly to native argv. NUL and invalid UTF-8
 fail before cmux creation. OpenCode extra TUI args are unsupported; Codex accepts
-`--profile NAME`, Claude only `--bare`/`--safe-mode`. Session policy is metadata;
+`--profile NAME`, Claude only `--bare`/`--safe-mode` outside managed workflows.
+Managed Claude workflows require empty args. Session policy is metadata;
 resume/reset is outside this launcher. `_seat`/ForegroundLauncher remain separate
 one-shot handshake facilities.
 
@@ -48,10 +88,11 @@ persisted as UNVERIFIED, so interruption cannot erase the attempted identity.
 No native session or READY proof is inferred. Explicit headless flags retain their
 paths. See [transport evidence](../../docs/evidence/cmux-agent-message-transport-v1-result.md).
 
-## Explicit cmux agent transport
+## Explicit cmux agent transport (non-workflow only)
 
-`CMUXTransport` also implements `WorkflowTransportAdapter.Dispatch/Collect` for
-`NewWorkflowTransportRunner`. Dispatch claims the existing workflow outbox with
+The retained historical `CMUXTransport` implementation includes
+`WorkflowTransportAdapter.Dispatch/Collect` for isolated protocol tests. It is not
+wired by the production workflow coordinator. Dispatch claims an outbox with
 `BeginCMUXDispatch`; it preserves message/request/generation and wraps the intent
 with the sender/recipient launch registrations. Collect reads the original sender's
 inbox and accepts only strict `workflow_reply` JSON with matching terminal status,
@@ -138,7 +179,7 @@ The [S5 thin coordinator](../coordinator/README.md) now serves assign/send/inbox
 
 `Compile(snapshot *config.Resolved, options Options) (*StartupPlan, error)` consumes a `config.Resolve` snapshot and calls `layout.Compile`. It is a pure data transformation: no filesystem reads/writes, executable lookup, process execution, cmux access, run allocation, or session registration. Resolve may read configured prompt files before this boundary.
 
-An optional [workflow configuration](../config/README.md#可选-workflow-配置与冻结) is validated through the same `config.ValidateWorkflow` contract during source validation, layout/startup compilation and snapshot restoration. Resolve normalizes `build_review` and `approval` steps by entry/next order or pipeline route spacing and includes the detached workflow in the config digest. `StartupPlan.Config`, `RunSnapshot.Config` and the existing run config JSON freeze the same workflow without rereading its source. Frozen JSON rejects ambiguous workflow nulls/duplicate keys as well as invalid values. The [loop-core reducer and store tick](../loopcore/README.md) persist progress in the existing journal; coordinator IPC saves replies, next dispatch and cursor atomically. ACK/DONE alone never advances a workflow. Native communication remains bounded by the selected adapter's verification status. See [approval](../../examples/approval.yaml), [build_review](../../examples/workflow.yaml) and [pipeline syntax](../../how-to-use.md#工作流类型).
+An optional [workflow configuration](../config/README.md#可选-workflow-配置与冻结) is validated through the same `config.ValidateWorkflow` contract during source validation, layout/startup compilation and snapshot restoration. Resolve normalizes `build_review` and `approval` steps by entry/next order, pipeline route spacing, or the lead-routed worker pool and includes the detached workflow in the config digest. `StartupPlan.Config`, `RunSnapshot.Config` and the existing run config JSON freeze the same workflow without rereading its source. Frozen JSON rejects ambiguous workflow nulls/duplicate keys as well as invalid values. The [loop-core reducer and store tick](../loopcore/README.md) persist progress in the existing journal; coordinator IPC saves replies, next dispatch and cursor atomically. ACK/DONE alone never advances a workflow. Native communication remains bounded by the selected adapter's verification status. See [approval](../../examples/approval.yaml), [build_review](../../examples/workflow.yaml), [lead-routed](../../examples/lead-routed.yaml) and [pipeline syntax](../../how-to-use.md#工作流类型).
 
 ## S6.1 run/agent file context
 
@@ -214,7 +255,7 @@ The hidden CLI `_seat --snapshot <absolute> --agent <id>` accepts exactly these 
 
 Supply an explicit `WindowID` as a UUID or typed ref (`window:N`); split targets also require typed workspace/surface refs or UUIDs. No ambient cmux target is selected. For the first visual leaf (all PanePath children 0), omit workspace/surface to build `cmux --json --id-format uuids new-workspace --window ID --cwd CWD --focus false`. For a new right/lower subtree, supply the verified existing left/upper sibling surface and `SplitDepth` pointing to its child-1 ancestor; remaining path children must be 0. Horizontal maps to `new-split right`, vertical to `new-split down`, with explicit window/workspace/surface and focus false. A future launcher must traverse visual leaf order and verify returned targets; `Start`'s seat-ID order is not a cmux topology execution order.
 
-The historical builder's verified evidence is [cmux help](../../docs/evidence/S1-probe-final/cmux-help.json) and the existing [right](../../docs/evidence/S1-runtime-b7bf333c/codex-create-surface.json)/[down](../../docs/evidence/S1-runtime-b7bf333c/claude-create-surface.json) split argv. This older `BuildCMUXCommand` builder retains cwd/ratios as metadata and emits no shell transport. Default workspace creation now uses the separate `BuildCMUXWorkspaceCommand`/`LaunchCMUXWorkspace` API above, with whole-layout cwd/ratio data and explicitly quoted TUI commands. Tests execute only fake cmux. The launcher itself does not establish native READY; the CLI workflow path separately opens `OpenCMUXTransport`, which binds supported persistent OpenCode sessions before reporting the coordinator ready.
+The historical builder's verified evidence is [cmux help](../../docs/evidence/S1-probe-final/cmux-help.json) and the existing [right](../../docs/evidence/S1-runtime-b7bf333c/codex-create-surface.json)/[down](../../docs/evidence/S1-runtime-b7bf333c/claude-create-surface.json) split argv. This older `BuildCMUXCommand` builder retains cwd/ratios as metadata and emits no shell transport. Default workspace creation now uses the separate `BuildCMUXWorkspaceCommand`/`LaunchCMUXWorkspace` API above, with whole-layout cwd/ratio data and explicitly quoted TUI commands. Tests execute only fake cmux. The launcher itself does not establish native READY; the CLI workflow path separately opens `OpenCMUXTransport`, which binds supported OpenCode sessions before reporting the coordinator ready.
 
 ## S4 foreground OpenCode/Codex wiring (partial)
 
@@ -273,6 +314,18 @@ CLI `reconcile|resume <message-id> --run ID --agent ID --generation N [--run-dir
 `NewWorkflowRunner(sessions *SessionCoordinator)` exposes `Advance(ctx, actor, event)` and `Reply(ctx, ReplyMessage, event)`. The embedding process explicitly supplies the existing session coordinator/adapters and invokes the same workflow start/resume or structured reply events. A newly accepted event atomically stores its cursor, reply (if present), next dispatch and frozen recipient session mode using `store.AdvanceWorkflowWithSessions` / `ReplyWorkflowWithSessions`. The session choice lives in existing `WORKFLOW_DISPATCH_STORED` journal details; no table, schema migration or queue is added.
 
 After that commit, the runner synchronously calls `SessionCoordinator.Advance` for just the newly produced current dispatch, as its original lead sender. Input/busy/draft checks, stop/exit/recovery gates, independent fresh READY, exclusive action claims and submission evidence retain their S5 behavior. A successful terminal reply releases its current seat before the next dispatch, allowing the reviewer to execute the next step. The runner never invents handoffs, acceptance judgments, ACKs or retry/resume events. The reducer's reviewer `approve` event is the explicit decision; there is no extra decision agent/phase.
+
+The managed OpenCode adapter supports `fresh` by creating a new session through the
+TUI HTTP API and selecting it in the same pane. It verifies the cmux checkpoint and
+rendered session title before dispatch. Codex supports persistent sessions only.
+Its adapter queues a deterministic client user message through app-server, starts
+the exact queued submission and correlates the completed turn through thread history.
+Both adapters persist correlation before mutation, reconcile unknown responses
+without replay and validate the final structured JSON before workflow advancement.
+cmux carries no workflow task or result body.
+`EnableAutomatic`/`RunAutomatic` let a CMUX coordinator continue accepted work
+without a long-lived start/drain client. Busy queues are rechecked, unknown
+submissions retain the existing no-replay fence, and main decisions still yield.
 
 `WorkflowRunResult.Workflow` is the durable event receipt. `Dispatch` is the submission/queue observation from this call and is absent on historical event retries or terminal/paused transitions. `DispatchError` means the event already committed but the dispatch operation failed; the receipt remains available and no rollback or automatic retry is attempted. Unknown/rejected/mismatched submit evidence retains `SUBMIT_REQUESTED` and its existing coordination diagnostic. Missing adapters/input blockers retain queued work. Exact event retries return only the original workflow receipt, across restart and stop, and never reconsider that queued/unknown/failed dispatch. Opening the runner does not scan or drain existing outbox entries. Explicit recovery remains a separate API.
 

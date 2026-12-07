@@ -1,5 +1,9 @@
 # AgentFlow 使用说明
 
+小团队优先使用 [init → start 简化入口](docs/small-team.md)：无需先编辑工作流 YAML。
+默认只写 task.md，随后实现、独立审查；不通过退回实现，默认 3 次尝试。
+下面保留高级配置与原有运行命令的完整说明。
+
 ## 安装与第一次启动
 
 从 [GitHub Releases](https://github.com/ffunlake/agentflow/releases) 下载 macOS 二进制：Apple Silicon 使用 [`agentflow_darwin_arm64`](https://github.com/ffunlake/agentflow/releases/latest/download/agentflow_darwin_arm64)，Intel 使用 [`agentflow_darwin_amd64`](https://github.com/ffunlake/agentflow/releases/latest/download/agentflow_darwin_amd64)。下载后执行：
@@ -33,7 +37,7 @@ command -v opencode
 ./bin/agentflow up -f examples/team.yaml --run my-first-run --json
 ```
 
-`up` 会在当前 cmux window 创建一个新 workspace，启动协调器并保持前台运行。进入新 workspace 的 main 分屏后，直接用自然语言输入任务；完成后同一 run 可继续接收下一项任务。也可在启动命令中加 `--task "要做的任务"`，立即派发首项任务。每个 run ID 只能启动一次；重新创建一组分屏时请换一个新的 ID。
+`up` 会在当前 cmux window 创建一个新 workspace，启动协调器并保持前台运行。进入新 workspace 的 main 分屏后，直接用自然语言输入任务；完成后同一 run 可继续接收下一项任务。也可在启动命令中加 `--task "要做的任务"`，立即派发首项任务。任务启动后由协调器持续派发、收取结果和推进阶段；主 agent 的等待命令中断不会中断后台流转。每个 run ID 只能启动一次；重新创建一组分屏时请换一个新的 ID。
 
 按 `Ctrl-C` 停止启动命令运行的协调器；这不会代替你关闭 cmux workspace。若要重开已创建的 run，不要再次执行 `up`，使用首次输出中的 `run_dir`：
 
@@ -43,19 +47,192 @@ command -v opencode
 
 默认 `run_dir` 位于系统临时目录，适合试用；需要长期保留时，启动时用 `--run-dir` 指定私有目录。确认协调器已停止后，可在 cmux 中手动关闭 workspace。
 
-AgentFlow 默认 real `up` 按 YAML/JSON 布局创建新的 cmux workspace，并为每个 agent 启动对应的 Codex、OpenCode 或 Claude Code TUI，一个布局可混用三种工具。窗口创建后，主 agent 只复用这组已注册分屏，不得再次执行 `up`、`cmux new-workspace` 或 `cmux new-split`。
+AgentFlow 默认 real `up` 按 YAML/JSON 布局创建新的 cmux workspace，并为每个 agent 启动对应的 Codex、OpenCode 或 Claude Code TUI。配置 `terminal: orca` 可在已有本地 Orca workspace 中创建新的角色分屏，启动、重开及限制见 [Orca 使用说明](docs/orca.md)。窗口创建后，主 agent 只复用这组已注册分屏，不得再次执行 `up`、`cmux new-workspace` 或 `cmux new-split`。cmux workflow recipient 支持 OpenCode、Codex 和 Claude；Orca recipient 当前支持 OpenCode。
 
-`examples/team.yaml` 和 `team.json` 的当前最小路径是 main/Codex、builder/OpenCode、reviewer/OpenCode，两个 worker 使用 persistent 会话。协调器从已登记的 cmux surface 绑定原生 OpenCode session，通过精确 surface 的 `cmux send --paste`、`send-key enter` 投递，并用 OpenCode 自带的定向只读 DB 查询读取该消息对应的最终结构化结果；它不使用 `cmux agent message` inbox 投递，但需要 cmux 的 OpenCode session/resume 注册。投递前检查 surface/session 身份一致且 OpenCode 上一轮已结束。cmux 尚无独占输入租约，因此用户同时输入仍可能与派发竞争。启动只准备席位，不自动把角色说明当任务；主席位仅在用户启动后明确提出工作任务时调用 `workflow start --task`，状态询问直接回答。start 成功后，主 agent 调用一次 `workflow drain`；它推进并派发各阶段，直到完成、暂停、耗尽、超时，或等待 main 自己审批再返回。如果 main 是审批人，main 根据派发内容完成审批后继续调用 drain。不要手工 sleep/轮询，也不要在中间阶段停下。当前任务未结束时不能启动另一任务，完成后可在同一 run 再次启动。`up` 本身作为前台 coordinator 持续运行。
+workflow 按 worker 工具选择原生接口。OpenCode TUI 自带认证的 loopback HTTP server，协调器通过 Session API 派发并读取结果；Codex worker 通过原生 `codex queue` 接收任务，协调器用同版本 `codex app-server --stdio` 读取持久 thread 历史和结果。Claude worker 使用原生 inbox Unix socket，私有 hooks 校验固定 session/cwd，并关联输入与最终结果。cmux 负责分屏身份核对，任务正文和结果不会调用 `cmux agent message/inbox`。main 可选三种工具。Claude 的版本与验收限制见 [说明](docs/claude-visible.md)。
 
-workflow 支持两条显式前台路径：已有 cmux run 可通过 agent message/inbox transport 派发与收集结构化回传；headless run 使用同一工具和 `persistent` 会话，支持 Codex、OpenCode、Claude Code，并同步采集原生结果。headless 不创建或操作 cmux 分屏。
+Codex `queue` 当前只提供 `--message` 参数，因此派发正文会在该短暂子进程的 argv 中可见。消息不经过 cmux，但同机进程观察者隔离不在该通道的保证范围内。
+
+managed main 直接调用下面的命令；身份和并发版本由程序处理：
+
+```sh
+"$AGENTFLOW_BIN" workflow start --task "用户本轮明确任务" --json
+"$AGENTFLOW_BIN" workflow wait --json
+"$AGENTFLOW_BIN" workflow status --json
+```
+
+managed 分屏默认返回统一的精简交接视图：`next_action=WAIT_FOR_WORKER` 表示等待执行者，`DECIDE_NOW` 表示控制权已交给 main，`REPORT_COMPLETION` 表示任务已完成。`last_agent` 和 `latest_report` 在顶层提供最新回报者与结论；完整凭据用 `--brief=false --json` 获取，过长报告会显式标注截断并给出读取命令。外部命令默认仍保留完整 JSON，可用 `--brief` 选择精简视图。`wait` 即使查询时使用旧版本，遇到当前待 main 决策也会立即返回；该事实来自持久派发，不依赖调度缓存。shell 将等待命令转为后台进程时，main 必须收取该进程结束后的 stdout，再决定下一步。
+
+推荐使用 [lead-routed 配置](examples/lead-routed.yaml)，让 main 按当前需求选择 worker、审查或修正。wait 返回 `awaiting_actor=true` 时，main 使用 `workflow decide --kind dispatch --recipient reviewer --instruction "具体审查要求" --json`；每个 worker 结果都交回 main，确认当前需求完成后使用 `--kind complete`。固定 build-review 示例仍可用于预先明确的执行与审查步骤。启动说明和状态问题不作为任务。
+
+要让某个 OpenCode worker 每次收到 workflow 派发时从新会话开始，可设 `session: fresh`；每次派发通过 API 创建新会话并切换可见 TUI，保留分屏和项目文件，不再通过 `/new` 重置。只需清空指定 worker 时，不要改 `defaults.session`：
+
+```yaml
+agents:
+  builder:
+    session: fresh
+  reviewer:
+    session: persistent
+```
+
+当前只有 OpenCode worker 支持 `fresh`。Codex 和 Claude worker 必须设为 `persistent`；可见 Claude 的 args 必须留空。无原生 adapter 的配置在创建 run 目录和 cmux workspace 前失败，不会回退到 cmux 消息。
+
+worker 启动只执行 readiness 回合；具体角色要求随正式派发发送。`SENT` 表示原生接口已接受任务，最终关联回复才触发交接；`QUEUED`/`SEAT_BUSY` 表示等待空闲。OpenCode 使用确定性 message ID，Codex 使用确定性 `clientUserMessageId` 和 turn ID。Claude 在发送前保存私有 intent，只有匹配 dispatch 的输入 hook 才确认 SENT；只写入 socket 仍是未知结果。未知回执按已有证据对账，禁止盲目重发。非法最终 JSON 返回 `WORKFLOW_RESULT_INVALID`。
+
+常驻 coordinator 持续推进已接受的任务，重开后自动收取原会话的结果，无需手工填写 revision 或 drain。丢失提交回执时按预先保存的原生 message ID 查证，确认存在后继续收取，禁止重发未知任务。未确认的请求会显示明确诊断。暂停、耗尽和等待 main 决策仍保留；关闭的分屏不会自动复活。旧 run 若没有 API 描述文件，不能靠换一个 coordinator 自动升级通信路径；应保留旧证据，用新 run 建立 API 席位。
+
+可见 workflow 按终端后端选择会话核验方式。cmux 支持 OpenCode、Codex、Claude worker，
+Orca 当前支持 OpenCode worker。headless 使用同一工具和 `persistent` 会话，
+支持 Codex、OpenCode、Claude Code，并同步采集原生结果，不创建分屏。
 
 ## 工作流类型
 
-现有 `workflow` 支持三种类型。省略 `type` 等同 `build_review`，兼容旧配置。
+当前源码的 `workflow.type` 支持 **五种类型**。省略 `type` 等同 `build_review`。
+顶层省略整个 `workflow` 表示只启动角色布局，不执行工作流。
+已发布旧版可能只有 `build_review`、`approval`、`pipeline`；
+使用 `lead_routed`、`openspec` 或 `init/start` 前，请从当前源码执行 `make build`。
 
-- `build_review`：每步固定“执行者 → reviewer”。通过后进入 `next`；`changes` / `retry` 回到本步执行者；`blocked` 暂停。沿用 `entry`、`completion`、`steps` 配置。
-- `approval`：每步指定 `execute.agent` 和 `approver`。审批人可以是任一不同于本步执行者的分屏，也可以在其它步骤承担实际工作。通过后进入 `next`；`changes` 写明原因，并把任务退回本步（`self`）或某个更早步骤；修正后仍沿 `next` 顺序重新经过后续审批。每步尝试数在退回后累计，不会因返回旧步骤而重置。`retry` 回本步，`blocked` 暂停。它是线性办理链加有界退回，不是任意 DAG。
-- `pipeline`：按角色顺序逐个交接，不插入 reviewer。角色数量和顺序完全由 `flow` 决定；下面以三个执行角色为例：
+| 类型 | 主要配置字段 | 谁决定下一步 | 修改或失败后的去向 | 完整示例 |
+| --- | --- | --- | --- | --- |
+| `openspec` | `openspec.schema/project/change/bindings` | schema 产物依赖和阶段 bindings | 按 `changes` 退回上游，并使后继阶段失效 | [openspec.yaml](examples/openspec.yaml) |
+| `lead_routed` | `workers` | main 每轮选择一个 worker 或结束 | worker 报告交回 main 决定 | [lead-routed.yaml](examples/lead-routed.yaml) |
+| `build_review` | `entry/completion/steps`，每步 `reviewer` | 固定步骤链，reviewer 决定是否通过 | 退回本步执行者 | [team.yaml](examples/team.yaml) |
+| `approval` | `entry/completion/steps`，每步 `approver` | 固定步骤链，审批人决定是否通过 | 退回本步或某个更早步骤 | [approval.yaml](examples/approval.yaml) |
+| `pipeline` | `flow`、可选 `max_attempts` | `flow` 中的固定角色顺序 | `retry` 重做本阶段，`blocked` 暂停 | [pipeline.yaml](examples/pipeline.yaml) |
+
+`workflow.type`、角色和阶段是不同概念。三个分屏可以运行多步骤工作流。
+small-team 是 `init/start` 生成的 OpenSpec 模板，它使用 `task`、`apply`、`verify`
+三个阶段，分别完成任务说明、实现并自测、独立审查。它们不增加工作流类型数量。
+
+### openspec：产物依赖驱动
+
+需要可检查的任务说明、规格、设计或任务清单时，使用 `type: openspec`。
+标准 schema 定义产物、模板和 `requires` 依赖，AgentFlow 的 `bindings` 定义阶段角色。
+以下片段使用仓库提供的完整 schema，路径相对于团队 YAML：
+
+```yaml
+workflow:
+  type: openspec
+  openspec:
+    schema: ../openspec/schemas/agentflow/schema.yaml
+    project: ..
+    change: add-login
+    bindings:
+      proposal: {agent: builder, reviewer: reviewer}
+      specs: {agent: builder, reviewer: reviewer}
+      design: {agent: builder, reviewer: reviewer}
+      tasks: {agent: builder, reviewer: reviewer}
+      apply: {agent: builder, reviewer: reviewer, changes: tasks}
+      verify: {agent: reviewer, changes: apply}
+```
+
+每个 schema 产物以及 `apply`、`verify` 都需要 binding。执行者必须是非 lead agent，
+可选 reviewer 必须与执行者不同。没有 reviewer 的阶段收到合法 handoff 后直接推进。
+所有产物完成后进入 apply，再进入 verify。依赖同时就绪时按 schema 声明顺序执行，
+当前一次只派发一个阶段。
+
+`changes` 默认退回本阶段，verify 默认退回 apply；显式目标只能是上游依赖。
+退回会使目标及其传递后继失效，保留文件供修订。`max_attempts` 按阶段累计，默认 3，
+范围 1–10。产物必须实际存在。schema 配置 `apply.tracks` 时，还会检查任务清单是否全部完成。
+完整规则见 [OpenSpec 工作流](docs/openspec-workflows.md)，精简模板见[小团队入口](docs/small-team.md)。
+
+### lead_routed：main 动态派发
+
+需要根据调查或实现结果调整下一步时，使用 `lead_routed`：
+
+```yaml
+workflow:
+  type: lead_routed
+  workers: [builder, tester]
+```
+
+`workers` 必须是非空、不重复的已配置非 lead agent 列表。启动任务先交回 main 决定首次派发。
+每个 worker 的 handoff、retry 或 blocked 都交回 main。每次只运行一个 worker，
+worker 之间不直接交接，也没有自动插入的审查步骤。需要独立审查时由 main 明确派发。
+
+main 收到 `awaiting_actor=true` 后调用：
+
+```sh
+"$AGENTFLOW_BIN" workflow decide --kind dispatch --recipient builder \
+  --instruction "当前任务、工作范围和验收要求" --json
+"$AGENTFLOW_BIN" workflow wait --json
+```
+
+main 核实当前任务已完成后使用 `--kind complete`。需要用户决定时使用
+`--kind blocked --reason "具体阻塞"`，恢复后重新由 main 决定。
+此类型只配置 `workers`，不能混用 `flow`、顶层 `max_attempts` 或 `steps`。
+原任务、当前分派、上一 handoff 和失败原因随工作流状态保存，供下一次决策使用。
+
+### build_review：固定执行与审查
+
+预先知道谁实现、谁审查时，使用 `build_review`。以下是 `workflow` 配置片段，
+参与者还需要在顶层 `agents` 和 `layout` 中定义：
+
+```yaml
+workflow:
+  type: build_review
+  entry: implement
+  completion: done
+  steps:
+    - id: implement
+      execute: {agent: builder}
+      reviewer: reviewer
+      instruction: 实现当前任务并提供验证证据。
+      acceptance:
+        - 需求行为已实现。
+        - 相关验证通过且证据可复核。
+      handoff_required: true
+      max_attempts: 3
+      transitions:
+        approve: next
+        changes: self
+        retry: self
+        blocked: pause
+      next: done
+```
+
+每步固定先执行、再交给 reviewer。执行者和 reviewer 必须是不同 agent。
+reviewer 逐项确认 `acceptance` 后返回 approve，才进入 `next`。
+`changes` 或 `retry` 都回到本步执行者，`blocked` 暂停。
+每步 `max_attempts` 必填且范围为 1–10，耗尽后进入 `EXHAUSTED`。
+
+可以定义多个步骤，但从 `entry` 沿 `next` 必须经过全部步骤，再到 `completion`。
+声明顺序不决定执行顺序。完整示例见 [team.yaml](examples/team.yaml)，
+多步骤示例见 [workflow.yaml](examples/workflow.yaml)。
+
+### approval：逐步审批与退回
+
+需要每个步骤分别配置办理人与审批人时，使用 `approval`。
+它沿用 build_review 的 `entry`、`completion` 和 `steps` 结构，
+每步用 `approver` 替代 `reviewer`。例如某一步可以配置为：
+
+```yaml
+id: deliver
+execute: {agent: reviewer}
+approver: main
+instruction: 完成已批准的请求并提供交付证据。
+acceptance:
+  - 请求已完成，交付证据可复核。
+handoff_required: true
+max_attempts: 3
+transitions:
+  approve: next
+  changes: prepare
+  retry: self
+  blocked: pause
+next: done
+```
+
+这里的 `prepare` 必须是完整工作流中的更早步骤，见 [approval.yaml](examples/approval.yaml)。
+审批人可以在其它步骤执行工作，同一步禁止自己审批自己的工作。
+通过后进入 `next`；`changes` 必须带原因，退回 `self` 或某个更早步骤，
+修正后重新经过后续步骤。每步尝试次数累计，不会因退回而重置。
+`retry` 重做本步，`blocked` 暂停。此类型不支持任意分支或前进环。
+审批人是配置中的 agent，人工决定由 main 向用户收集后提交。
+
+### pipeline：固定角色流水线
+
+需要按固定顺序交接、无需自动插入 reviewer 时，使用 `pipeline`：
 
 ```yaml
 lead: main
@@ -65,22 +242,37 @@ workflow:
   max_attempts: 3 # 可省略，默认 3；范围 1–10
 ```
 
-`flow` 的首尾必须是顶层 `lead`；中间每个 ID 必须同时存在于 `agents` 和 `layout`。首尾的 `main` 表示主 agent 发起任务、并在最后收到 drain 结果，不是额外执行阶段。中间角色依次收到原始任务和上一角色的 handoff；每个角色的 `agents.<id>.prompt` 定义它负责的部分。正常 handoff 自动派给下一个角色，最后一个角色完成后 workflow 返回 `COMPLETED`，最终 handoff 随结果返回主 agent。`retry` 重做当前角色并消耗尝试次数；`blocked` 暂停，由 lead 显式 resume。pipeline 不支持 `approve` 或 `changes`，因为它没有独立审查阶段。
+`flow` 的首尾必须是顶层 `lead`，中间每个 ID 必须存在于 `agents` 和 `layout`。
+首尾的 main 表示发起任务和接收最终结果，不增加执行阶段。
+中间角色按顺序收到原任务和上一角色的 handoff，各角色的 `prompt` 定义本阶段职责。
+正常 handoff 自动交给下一个角色，最后一个角色完成后返回 `COMPLETED`。
+`retry` 重做当前角色并消耗尝试次数；`blocked` 暂停，由 lead 显式 resume。
+pipeline 不接受 approve 或 changes。需要自动审查与退回时，选择其它类型。
+增减角色时同步修改 `agents`、`layout` 和 `flow`。示例见 [pipeline.yaml](examples/pipeline.yaml)。
 
-可直接使用的三角色配置见 [examples/pipeline.yaml](examples/pipeline.yaml) 或 [examples/pipeline.json](examples/pipeline.json)。增减角色时，同步调整 `agents`、`layout` 和 `workflow.flow`；无需改代码。
-示例中 main seat 使用 full 权限，以便调用 AgentFlow 本地协调器；worker seats 保持默认权限。
+### 启动示例与共用规则
 
-启动 pipeline 示例：
+先把各示例的 `cwd` 改成目标项目，确认工具已安装并完成认证。以下命令任选一个执行，
+每次创建团队使用新的 run ID：
 
 ```sh
+./bin/agentflow up -f examples/team.yaml --run build-review-demo --json
+./bin/agentflow up -f examples/approval.yaml --run approval-demo --json
 ./bin/agentflow up -f examples/pipeline.yaml --run pipeline-demo --json
+./bin/agentflow up -f examples/lead-routed.yaml --run lead-routed-demo --json
+./bin/agentflow up -f examples/openspec.yaml --run openspec-demo --json
 ```
 
-该命令会在当前 cmux window 新建一个 workspace 并保持协调器运行；之后在新 workspace 的 main 分屏输入任务即可启动这条 pipeline。
+OpenSpec 还需确认 schema、project 和新 change 名称。启动后在 main 输入明确任务，
+或在 up 命令上添加 `--task "任务和验收要求"`。示例默认用 cmux，Orca 接入见
+[Orca 说明](docs/orca.md)。终端后端、agent 工具和工作流类型分别配置，worker 的可用工具仍受后端限制。
 
-`approval` 示例见 [examples/approval.yaml](examples/approval.yaml) 或 [examples/approval.json](examples/approval.json)。同一个角色可以在某一步执行、另一步审批；同一步禁止自己审批自己的工作。审批人写 `kind=approve` 和逐项通过结果；驳回写 `kind=changes` 与原因。退回目标只能是当前或更早的步骤，超过该步骤累计 `max_attempts` 后进入 `EXHAUSTED`。
-
-如果 lead/main 被配置为审批人，`workflow drain` 会在审批派给 main 时返回 `awaiting_actor=true`，让 main 执行 `workflow decide --kind approve --accepted true,...` 或 `workflow decide --kind changes --reason ...`，再以最新 revision 继续 drain。OpenCode worker 的结构化最终回复由绑定的 TUI adapter 收集；不需要另发普通 cmux 消息。三种类型复用持久 cursor、outbox、generation 和幂等门禁；配置可表达的流程不代表每种工具组合都已通过真实 cmux 收发验收。
+如果 main 是某步 reviewer 或 approver，`workflow wait` 会在轮到 main 时返回
+`awaiting_actor=true`。main 使用 `workflow decide --kind approve --accepted true,...`
+或 `--kind changes --reason "具体修正意见"` 决策，再继续 wait。
+worker 的结构化结果由对应原生 adapter 收集。
+五类工作流共用持久游标、待派发记录、generation 和请求幂等检查。
+配置在启动时冻结，修改源 YAML 只影响新 run。
 
 ## 默认启动 cmux 布局
 
@@ -108,17 +300,17 @@ make build
   --claude-binary "/absolute/path/claude" --json
 ```
 
-默认 PATH 查找跳过 cmux routing shims。单工具布局也支持 `--native-binary`，不能与该工具的专用 override 同时使用。TUI 扩展 args 仅支持 Codex 的 `--profile NAME` 和 Claude 精确的 `--bare` / `--safe-mode`；OpenCode TUI 不接受额外 args。Claude 默认 bare，OAuth 的 safe-mode 选择见后文。model 通过 argv 传递。session policy 保留在快照，启动不执行原会话 resume/reset。
+默认 PATH 查找跳过 cmux routing shims。单工具布局也支持 `--native-binary`，不能与该工具的专用 override 同时使用。TUI 扩展 args 支持 Codex 的 `--profile NAME`；OpenCode TUI 不接受额外 args。Claude 无 workflow 布局仍默认 bare，并允许精确的 `--bare` / `--safe-mode`；可见 workflow 要求空 args，由本次启动注入正常模式与私有 hooks/settings。headless OAuth 选择见后文。model 通过 argv 传递。session policy 保留在快照，启动不执行原会话 resume/reset。
 
 没有 workflow 的配置成功后 `up` 输出 `status=LAUNCHED` 并退出；包含 workflow 的配置会在创建 workspace 后自动启动前台 coordinator，输出 `coordinator_ready=true` 并保持运行。只有提供 `--task` 才自动启动第一项任务；否则等待主席位调用 `workflow start --task`。`cmux.workspace_id/workspace_ref` 和 `cmux.surfaces[]` 返回真实坐标及 agent/tool 映射。run 目录的 `up.requested.json`、`config.resolved.json`、`cmux.launch.json` 保存请求、冻结角色和启动结果。`state.db` 的 seats 与 journal 持久保存每个 logical agent 的 generation、launch identity、workspace/surface UUID 与 refs。`executed=true` 表示 workspace 创建已确认；`native_process=LAUNCH_REQUESTED` 不证明工具仍存活或模型已就绪。
 
-此路径返回 `runtime_communication=UNVERIFIED`、`registration=SURFACE_REGISTERED`；含 workflow 时 `coordinator_ready=true`，否则为 false。launcher 初始将 surface 记为 `LAUNCHED`、native session ID 留空；当前团队配置的 OpenCode worker 由协调器校验并绑定原生 session 后才升为 `READY`。含 workflow 时不需要另开 coordinator 命令，工具可能展示自身的登录/信任/权限提示。创建失败、超时或返回不可解析会保留 attempt，重复 up 不重放；先检查 retained evidence 和实际状态。`--workspace` / `--surface` 不接受已有目标。
+launcher 初始将 surface 记为 `LAUNCHED`、native session ID 留空；workflow coordinator 核对 OpenCode session、Codex thread 或 Claude 私有 launch/hooks 后才把 worker 升为 `READY`。含 workflow 时不需要另开 coordinator 命令。创建失败、超时或返回不可解析会保留 attempt，重复 up 不重放；先检查 retained evidence 和实际状态。
 
 ## 显式 cmux 消息通道
 
-本节是旧的通用 `cmux agent message` transport，当前 `examples/team.yaml` / `team.json` 的 OpenCode worker workflow 不使用它。
+本节是显式手动 `cmux agent message` transport。任何当前 workflow 都不会使用它。
 
-含 `workflow` 的配置不需要手动执行本节：`up` 会自动启动 coordinator；有 `--task` 时才发出首个 workflow start。以下命令只适用于没有 workflow 的旧 run，或需要手动控制 transport 的场景。将实际输出的路径复制到终端的 `RUN_DIR`，启动已有 run 的前台 coordinator：
+以下命令只适用于没有 workflow 的 run，或显式手动控制 transport 的场景。含 workflow 的 run 始终使用 provider-native adapter，不能切换到本通道。
 
 ```sh
 RUN_DIR="<复制 up 输出的 run_dir 绝对路径>"
@@ -139,13 +331,13 @@ RUN_DIR="<复制 up 输出的 run_dir 绝对路径>"
 
 `cmux-inbox` 按 caller 的绑定 surface 只读查询 native inbox，保留 native message ID、source/target/body 与原始 JSON；可接纳已登记来源 surface 的消息，或与已确认 outbound receipt 完全匹配的 agentflow 回显。跨调用读到历史 ID 时，source（名称与 surface/workspace）、target、body 及接收 agent/generation 一致则幂等跳过，原始凭据保留；同批新 ID 正常接纳，重开后的 `[old,new]` 和 `[new,old]` 语义相同。历史 ID 内容/身份冲突返回 `CMUX_EVENT_DUPLICATE`；同批重复 ID、未知新 source、错 surface 仍拒绝整批，事务失败整体回滚。native state/raw 元数据变化不会生成新事件，返回的 `messages` 包含本次观察到的历史与新消息，不能把每次返回都当作新工作。当前是最小、有限批次入口，每次最多读取最新 100 条、stdout/stderr 各最多 64 KiB；没有增量游标或自动 drain。不会 mark-read、自动 ACK、解释 READY/DONE 或推进 workflow。cmux hooks 是否支持当前工具、是否接收到消息仍需独立真实验收；本轮只用 fake cmux 验证产品接线。
 
-普通 `send/inbox` 保持现有 store 消息接口。以上两个 cmux 消息命令本身只操作 transport 凭据；结构化 workflow 回传由下面的显式 drain 处理。
+普通 `send/inbox` 保持现有 store 消息接口。以上两个 cmux 消息命令只操作 transport 凭据，不推进 workflow。
 
-## CMUX workflow 前台协作
+## 已移除的 CMUX workflow 消息协议
 
-以下结构化 inbox 协议适用于未走 OpenCode TUI 适配器的旧通用路径；`examples/team.yaml` / `team.json` 的 builder 与 reviewer 由协调器直接投递到已登记的原生 TUI 并读取对应 session 结果。
+以下内容仅记录旧版协议，当前版本不会为 workflow 调用 `cmux agent message/inbox`。OpenCode 与 Codex worker 都由原生 adapter 派发和收集结果；没有原生 adapter 的配置直接失败。不要按本节命令启动新的 workflow。
 
-run 的冻结配置必须包含 `workflow`，例如默认 real `up -f examples/workflow.yaml --run cmux-workflow-demo --json` 创建的 run。可混用工具，session policy 在这条路径只作为启动元数据，不执行 fresh/reset。已有 run 无法通过编辑源配置补入或更换 workflow。
+run 的冻结配置必须包含 `workflow`，例如默认 real `up -f examples/workflow.yaml --run cmux-workflow-demo --json` 创建的 run。可混用工具；此旧通用 transport 的 session policy 只作为启动元数据，不执行 fresh/reset，且 `session: fresh` 暂不支持。已有 run 无法通过编辑源配置补入或更换 workflow。
 
 含 `workflow` 的 `up` 会自动执行以下 `start`；只有手动控制旧 run 时才需要在第二个终端执行。`RUN_DIR` 使用该 workflow run 的 up 输出路径：
 
@@ -339,7 +531,7 @@ OpenCode 和 Claude 只需把上面的配置文件、headless 标志和 run ID �
 ## 6. Headless 重要限制
 
 - 当前只支持同一工具、`persistent`、generation 1 的 headless run。
-- headless 不支持混合工具、fresh/reset、后台常驻调度；cmux 支持混合工具启动与显式前台 workflow transport，真实 hooks 和 native READY 仍未验收。
+- headless 不支持混合工具、fresh/reset、后台常驻调度；可见 cmux workflow 可混合 OpenCode 和 persistent Codex worker，但业务消息走 provider 原生接口。
 - 强制杀进程后的 stale lock 不会自动接管；先人工核对。
 - 超时或结果未知时不要换新的 `request-id` 重发，先用原 request 查询并检查 `status`。
 - `permissions: full` 只表示请求更高权限，不等于权限实际生效。

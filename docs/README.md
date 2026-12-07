@@ -1,9 +1,19 @@
 # AgentFlow 文档入口
 
-当前状态（2026-11-03）：S0–S7.2 的本地基础实现与 S7.3 代码侧完整故障矩阵已验证，新增 30 个表驱动场景、全量 test/build/check/tidy 及核心 race 均 PASS。产品整体保持 PARTIAL；真实 native/cmux 三工具 e2e、有效权限、现场 attach/stop、真实上下文注入与恢复仍 PARTIAL/UNVERIFIED。S1 历史受控原生 PASS 保留各自环境与动作边界，本轮没有新增原生通过项。
+当前路径：OpenCode worker 使用可见 TUI 的 Session HTTP API；Codex 使用 `codex queue` 和同版本 stdio app-server；Claude 使用原生 inbox Unix socket 和私有 launch hooks。workflow 业务消息不经过 cmux。OpenCode 支持 fresh/persistent，Codex/Claude worker 仅支持 persistent。Claude 2.1.336 的真实投递与失败回收已验证，成功模型闭环受 provider HTTP 403 阻断；具体边界见下方报告。
 
 | 文档 | 用途 |
 |---|---|
+| [五类工作流参考](../how-to-use.md#工作流类型) / [示例索引](../examples/README.md) | openspec、lead_routed、build_review、approval、pipeline 的用途、字段、流转与启动方式；模板、角色和阶段的区别 |
+| [小团队入口](small-team.md) | init/start/explain、单份任务说明、实现与独立审查、失败退回及 3 次尝试上限 |
+| [Claude 可见工作流](claude-visible.md) / [实测证据](evidence/claude-visible-socket-20261204.md) | Claude 原生 socket 与 hooks、正常认证、persistent 限制、未知回执恢复及 HTTP 403 验收阻塞 |
+| [Orca 终端后端](orca.md) | Orca CLI、角色分屏绑定、OpenCode 原生工作流、重开与能力边界 |
+| [小团队全 OpenCode 实测](evidence/small-team-opencode-e2e-20261130.md) | 编译后二进制、真实 init/start、独立审查、主 Agent 自然语言交付、零 cmux 业务消息 |
+| [OpenSpec 工作流](openspec-workflows.md) / [新引擎设计](plans/2026-11-30-openspec-engine-design.md) | 标准 schema、阶段/Agent 映射、产物门禁、依赖失效、恢复与新示例 |
+| [OpenSpec 引擎真实 E2E](evidence/openspec-engine-e2e-20261130.md) | 官方 CLI 校验、真实产物/实现/独立验证、正常重开无重复派发及现场限制 |
+| [会话 API 修复与真实验收](evidence/session-api-fix-20261112.md) / [收缩设计](plans/2026-11-12-session-api-simplification.md) | 当前默认通信、简化的 managed CLI、长 handoff、fresh 退回闭环、重开恢复与 videocopy 真实项目证据 |
+| [Codex 原生工作流设计](plans/2026-11-27-native-codex-workflow-design.md) | Codex 原生 queue 投递、app-server 结果关联、未知回执恢复，以及 workflow 消息移出 cmux 的边界 |
+| [Codex 原生工作流真实 E2E](evidence/native-codex-workflow-e2e-20261127.md) | 重编译二进制、真实 YAML、OpenCode main、Codex worker、两次真实模型回合和零 cmux 业务消息证据 |
 | [访谈决策](plans/2026-11-02-agentflow-interview-decisions.md) | 已确认需求和取舍，是后续文档的需求依据 |
 | [架构设计](plans/2026-11-02-agentflow-design.md) | 产品边界、通信模式、会话策略和文件上下文 |
 | [技术实现文档](plans/2026-11-02-agentflow-technical-spec.md) | 模块、配置、五张表、IPC、适配器及恢复规则 |
@@ -11,7 +21,7 @@
 | [Go 工程使用说明](../README.md) | 构建、格式、测试、check、CLI 范围和退出码 |
 | [S5 thin coordinator](../internal/coordinator/README.md) / [设计](plans/2026-11-03-s5-thin-coordinator-design.md) / [结果](evidence/s5-thin-coordinator-result.md) | 已有 run 的单实例前台 IPC、消息/stop 转发、代际与共享幂等；本地验证 PASS，原生能力 PARTIAL |
 | [单 OpenCode 真实 up](evidence/s4-real-up-single-seat-3117cc8e/README.md) / [设计](plans/2026-11-03-s4-real-up-single-seat-design.md) | 先持锁、私有 snapshot/context、exact JSONL/nonce READY、同锁 coordinator IPC；一次现场验证 PASS，整体能力 PARTIAL |
-| [Workflow 配置与冻结](../internal/config/README.md#可选-workflow-配置与冻结) / [loop-core](../internal/loopcore/README.md) / [IPC 接线](../internal/coordinator/README.md#workflow-event-flow) / [使用示例](../examples/approval.yaml) | `build_review`、逐步指定审批人并允许有限前置退回的 `approval`、动态长度 `pipeline`；共用纯 reducer 与原子 reply/派发/cursor journal |
+| [Workflow 配置与冻结](../internal/config/README.md#可选-workflow-配置与冻结) / [loop-core](../internal/loopcore/README.md) / [IPC 接线](../internal/coordinator/README.md#workflow-event-flow) / [lead_routed 示例](../examples/lead-routed.yaml) | `build_review`、有限退回的 `approval`、固定顺序 `pipeline`、主 agent 动态选择下一个 worker 的 `lead_routed`；共用纯 reducer 与原子 reply/派发/cursor journal |
 | [可注入 Workflow runner](../internal/runtime/README.md#workflow-runner) / [fake e2e 结果](evidence/workflow-runner-fake-e2e-result.md) | 显式注入 adapter 后同步消费新事件 outbox，三角色两步 fake IPC 完成；未知/失败/stop/旧代际不自动重放，默认 CLI 与真实 native 能力仍 PARTIAL |
 | [CMUX OpenCode 结果采集修复](evidence/cmux-opencode-result-collection-fix-20261106.md) | 长 session export 截断导致工作流死等；改为定向只读 session DB 查询与唯一 dispatch ID 关联；本地全量检查通过，已运行旧 run 不自动重放 |
 | [cmux 输入 ownership 调查](evidence/cmux-input-ownership-guard-2026-11-04.md) | cmux 0.65.2 实时 API 与同版本源码核对；exactly-once/屏幕检查不构成独占 lease，真实 NativeSubmitGuard 保持 UNIMPLEMENTED |
@@ -29,4 +39,4 @@
 | [架构说明草稿](agentflow-explainer.md) | 可视化页面的 Markdown 内容 |
 | [实施路线草稿](agentflow-implementation-explainer.md) | 可视化实施页面的 Markdown 内容 |
 
-先读 S7.3 最终报告了解交付范围，再按访谈决策与实施计划核对需求。后续工作是补齐 S1 真实工具能力、S4 launcher/适配器/READY IPC 接线及 S5–S7 现场证据；本地测试通过不关闭这些阶段出口。
+先读最新会话 API 验收报告了解当前默认路径及限制，再按访谈决策和历史阶段报告核对其它能力；本地测试通过不替代对应工具组合的真实验收。

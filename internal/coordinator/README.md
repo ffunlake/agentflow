@@ -31,16 +31,17 @@ messages; the CLI performs that step after workspace creation.
 The explicit headless flags below retain their existing execution/service paths.
 See [launcher evidence](../../docs/evidence/cmux-layout-launcher-v1-result.md).
 
-`OpenCMUXTransport(ctx, dir, runID, absoluteBinary)` / CLI
-`coordinator --cmux-transport` reopens a launcher run under the same private run
-lock and IPC actor validator. It requires persisted surface registrations and
-installs the cmux workflow adapter and two explicit message methods:
-
-For workflows whose execution/reviewer seats (or pipeline hops) are all persistent OpenCode roles,
-the adapter binds each worker to the session reported for its exact surface and
-uses OpenCode's native session database for submit/result collection. It does not
-send workflow assignments through `cmux agent message`. Other tool mixes use the
-generic cmux message/inbox adapter and require a live native message recipient.
+`OpenCMUXTransport(ctx, dir, runID, absoluteBinary)` reopens a launcher run under
+the same private lock and IPC actor validator. Workflow recipients are routed per
+provider: OpenCode uses its authenticated Session HTTP API; Codex uses native
+`codex queue` for delivery and an owned stdio app-server for result history;
+Claude uses the native inbox socket and private launch hooks with dispatch-bound
+input/final receipts. The
+router never falls back to `cmux agent message/inbox`.
+cmux remains read-only for surface and visible session/thread verification. OpenCode
+supports fresh/persistent; Codex and Claude require persistent; unsupported recipients fail
+before workspace creation. Runs without a workflow retain two explicit manual cmux
+message methods:
 
 | Method | Params | Result |
 | --- | --- | --- |
@@ -56,20 +57,23 @@ persisted source/target/body and receiving agent/generation; only new IDs append
 events. Reopened mixed batches work in either order. Conflicting history, duplicate
 IDs within a batch, unknown new sources and wrong surfaces reject the batch;
 transaction failures roll back all writes. State/raw changes retain the first
-receipt and create no new event. Neither message method establishes native READY or
-advances workflow. Cmux mode normally installs `NewWorkflowTransportRunner(db,
-transport)`: accepted start/resume events send only their new outbox; explicit lead
-drain reads the original dispatch sender's bound inbox and commits structured replies.
-When every non-lead workflow role is a persistent OpenCode seat and the lead is only
-an approver, it instead uses the registered OpenCode TUI adapter: it submits to the
-exact surface, reads that session's final structured result, and yields when the
-dispatch is addressed to the lead. The lead records `approve`/`changes` through
-`workflow decide`. The generic inbox route still requires exact native source name
-and current source/target launch bindings. Opening/serving never drains. The opt-in
-is mutually exclusive with headless mode. `workflow --cmux-transport` owns the same
-foreground coordinator for one CLI invocation and closes it afterwards; a competing
-owner is rejected.
-See [workflow protocol and evidence](../../docs/evidence/cmux-workflow-transport-v1-result.md).
+receipt and create no new event. Neither explicit message method establishes native
+READY or advances workflow. Workflow results come only from provider-native adapters
+and strict structured result validation. Lead decisions use `workflow decide`;
+worker replies are never accepted from cmux inbox evidence. Opening/serving never
+drains. The mode remains mutually exclusive with headless operation.
+
+Managed `up` and `coordinator --cmux-transport` call `AutomateWorkflows` before
+serving. Accepted new workflow events activate a coordinator-owned polling loop;
+explicit wait also activates it after reopen. Opening, status queries and exact
+event replays alone remain passive. OpenCode and Codex submissions return before model
+completion, so disconnecting the initiating client does not strand the next
+outbox. The scheduler rechecks busy queued seats, collects only dispatch-bound
+final turns, and advances build/review corrections automatically. Unknown native
+actions are never resent. Status includes the durable current delivery and the
+latest automatic collection diagnostic; shutdown cancels and joins the scheduler
+before closing the store.
+See the [native Codex design](../../docs/plans/2026-11-27-native-codex-workflow-design.md).
 
 ## Explicit headless OpenCode v1
 
@@ -226,7 +230,7 @@ The returned `result.workflow.cursor` contains the current revision and dispatch
 {"v":1,"requestId":"handoff-1","actor":{"runId":"demo","agentId":"builder","generation":1},"method":"reply","params":{"message_id":"<execute-dispatch-id>","body":"Implementation and test evidence saved.","status":"DONE","workflow":{"revision":1,"kind":"handoff","handoff":{"summary":"Implemented the change","evidence":["tests.log"],"next":"Review the saved work"}}}}
 ```
 
-This saves the ordinary reply, review dispatch and cursor in one immediate transaction. The configured reviewer replies to the **review dispatch** with `kind=approve` and `accepted=[true,...]`, one judgment per frozen criterion. Structured replies require an explicit matching terminal status: `handoff/approve/changes` use `DONE`, `retry` uses `FAILED`, and `blocked` uses `BLOCKED_CONFIRM`. Missing, nonterminal or mismatched status rejects the entire operation before any reply/cursor/dispatch write, so superseded work cannot leave the reporting seat busy. `changes/retry/blocked` require a reason; changes/retry consume the finite attempt budget, blocked pauses, and lead resume starts a new execution attempt. Completed/exhausted states reject new events. Plain ACK, `status=DONE`, free text and S6 file report publication do not implicitly advance or approve anything. Structured event kind and judgments drive the reducer; reply status remains a saved agent claim.
+This saves the ordinary reply, next dispatch and cursor in one immediate transaction. The configured reviewer replies to the **review dispatch** with `kind=approve` and `accepted=[true,...]`, one judgment per frozen criterion. A `lead_routed` worker replies to its work dispatch; the resulting lead decision accepts `kind=dispatch` with configured `recipient` and nonempty `instruction`, or `kind=complete`. Structured replies require an explicit matching terminal status: `handoff/approve/changes/dispatch/complete` use `DONE`, `retry` uses `FAILED`, and `blocked` uses `BLOCKED_CONFIRM`. Missing, nonterminal or mismatched status rejects the entire operation before any reply/cursor/dispatch write, so superseded work cannot leave the reporting seat busy. `changes/retry/blocked` require a reason; changes/retry consume the finite attempt budget in fixed workflows, blocked pauses, and lead resume starts a new execution or coordination decision. Completed/exhausted states reject new events. Plain ACK, `status=DONE`, free text and S6 file report publication do not implicitly advance or approve anything. Structured event kind and judgments drive the reducer; reply status remains a saved agent claim.
 
 Workflow identity and event ID derive only from the envelope; message ID derives only from the reply route. Nested workflow/handoff keys reject unknown/duplicate/case-variant/null fields. Every event rechecks current actor, dispatch generation, revision, frozen config and stop intent in the committing transaction. Exact retries return the original reply, dispatch and journal receipt across coordinator restart, including after stop; changed event/body conflicts, and an invalid status fails the terminal-status gate. Requests share message/ACK/stop namespaces, event IDs are unique across the run, and lead `workflow:<revision>` IDs are reserved for generated dispatches. Failed events save neither reply nor cursor/dispatch. Responses use `status=WORKFLOW_ADVANCED`, `executed=false`, `capability_status=PARTIAL`, `runtime_communication=UNVERIFIED`; this confirms persistence only.
 

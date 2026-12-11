@@ -4,6 +4,10 @@
 
 | 文档 | 用途 |
 |---|---|
+| [Orca 协调机制对照](plans/2026-12-10-orca-coordination-reference.md) / [协调工具契约](desktop-coordination-protocol.md) / [真实闭环验收](evidence/desktop-coordination-20261210.md) | 已接通 OpenCode 主 Agent 协调：实时角色发现、既有 worker 原生派发、带身份报告与主 Agent 自动汇总 |
+| [内置工作流契约](desktop-workflow-presets.md) / [验收记录](evidence/desktop-workflow-presets-20261210.md) | 五类 workflow 选择、角色绑定与只读预览；主 Agent 初始化工具选择与协调指令修复 |
+| [第二版实施](plans/2026-12-10-desktop-v2-implementation.md) / [第二版共同协议](desktop-v2-protocol.md) / [验证记录](evidence/desktop-v2-20261210.md) | 已实现：工作会话导航、默认主 Agent、角色提示词、持久化、工作流画布配置和 OpenCode 原生恢复；自动执行尚未实现 |
+| [桌面版一期设计](plans/2026-12-10-desktop-v1-design.md) / [实施计划](plans/2026-12-10-desktop-v1-implementation.md) / [D1 验证记录](evidence/desktop-d1-20261210.md) / [桌面协议](desktop-protocol.md) | Electron＋React＋Go sidecar；D1 自有终端已实现，角色持久化、工作流画布和自动协作尚未实现 |
 | [五类工作流参考](../how-to-use.md#工作流类型) / [示例索引](../examples/README.md) | openspec、lead_routed、build_review、approval、pipeline 的用途、字段、流转与启动方式；模板、角色和阶段的区别 |
 | [小团队入口](small-team.md) | init/start/explain、单份任务说明、实现与独立审查、失败退回及 3 次尝试上限 |
 | [Claude 可见工作流](claude-visible.md) / [实测证据](evidence/claude-visible-socket-20261204.md) | Claude 原生 socket 与 hooks、正常认证、persistent 限制、未知回执恢复及 HTTP 403 验收阻塞 |

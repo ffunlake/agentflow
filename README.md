@@ -2,6 +2,25 @@
 
 让实现 Agent 完成任务，独立审查 Agent 检查结果；有问题就退回修改，通过后交付。
 
+## 桌面版开发预览
+
+桌面版采用 Electron＋React＋Go sidecar，目标是自有终端分屏、动态角色和可配置工作流。
+第二版提供工作会话导航、主 Agent、可编辑角色提示词与固定规则、配置持久化、原生终端分屏和内置工作流选择。新建会话时可选择主 Agent 使用 OpenCode 或 Codex；工作角色可选择 Shell、Codex 或 OpenCode。主 Agent 协调模式自动发现当前工作角色，无需重复绑定。OpenCode 主 Agent 与 OpenCode worker 已接通真实工具派发、报告和自动汇总；其他四类模板仍提供配置与预览。
+
+需要 macOS、Node.js 22+、npm 和 Go 1.25+。在仓库根目录运行：
+
+```sh
+npm --prefix desktop ci
+make desktop-run
+```
+
+运行桌面验证：`make desktop-check`。真实 OpenCode 的无模型恢复验证使用 `npm --prefix desktop run test:provider`。Codex 原生会话恢复尚未验证。
+详见[桌面使用说明](desktop/README.md)、[桌面设计](docs/plans/2026-12-10-desktop-v1-design.md)和[阶段计划](docs/plans/2026-12-10-desktop-v1-implementation.md)。
+当前验证证据见 [D1 桌面终端记录](docs/evidence/desktop-d1-20261210.md)。
+第二版验证进度见 [D2 记录](docs/evidence/desktop-v2-20261210.md)。
+主 Agent 协调职责与模板选择更新见[修复记录](docs/evidence/desktop-workflow-presets-20261210.md)。
+自动协调的实现依据和真实任务验证见[Orca 机制对照](docs/plans/2026-12-10-orca-coordination-reference.md)与[协调验收记录](docs/evidence/desktop-coordination-20261210.md)。
+
 ## 快速启动
 
 需要 macOS、cmux 或 Orca，以及已安装并登录的 Codex 和 OpenCode。Orca 入口与能力范围见 [Orca 使用说明](docs/orca.md)。下面会下载 Apple Silicon 版本；Intel Mac 请把链接末尾改为 `agentflow_darwin_amd64`。

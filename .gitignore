@@ -1,5 +1,10 @@
 /.cache/
 /bin/
+/desktop/node_modules/
+/desktop/dist/
+/desktop/dist-electron/
+/desktop/test-results/
+/desktop/playwright-report/
 /docs/evidence/**/scratch/
 
 # Harness is a local shared-rules checkout; CI fetches it separately.

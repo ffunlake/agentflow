@@ -15,7 +15,7 @@ export TMPDIR := $(CURDIR)/.cache/tmp
 export GOFLAGS := -mod=readonly
 export CGO_ENABLED := 0
 
-.PHONY: prepare deps build fmt fmt-check vet test test-unit test-integration test-e2e check verify-probes
+.PHONY: prepare deps build fmt fmt-check vet test test-unit test-integration test-e2e check verify-probes desktop-host desktop-build desktop-run desktop-check
 
 prepare:
 	@mkdir -p "$(GOCACHE)" "$(GOMODCACHE)" "$(GOPATH)" "$(GOTMPDIR)"
@@ -27,6 +27,22 @@ deps: prepare
 build: prepare
 	@mkdir -p bin
 	go build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/agentflow ./cmd/agentflow
+
+desktop-host: prepare
+	@mkdir -p bin
+	go build -trimpath -o bin/agentflow-desktop-host ./cmd/agentflow-desktop-host
+
+desktop-build: desktop-host
+	npm --prefix desktop run build
+
+desktop-run: desktop-build
+	npm --prefix desktop run start
+
+desktop-check: desktop-host
+	npm --prefix desktop run typecheck
+	npm --prefix desktop test
+	npm --prefix desktop run build
+	npm --prefix desktop run test:smoke
 
 fmt:
 	gofmt -w $(GO_DIRS)
